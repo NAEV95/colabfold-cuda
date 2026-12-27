@@ -71,13 +71,19 @@ inline void maskRows(float* y, const float* x, const float* valid, size_t rows, 
   if (rows) maskRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, valid, rows, C, vRows ? vRows : rows);
 }
 // SwiGluFeedForward (dense): x += output(silu(gate x) * value x)
+// (rows a page at a time, its hidden ~0.5 GB: the confidence head's pair transition is 2048 wide, 10 GB at 1,100 tokens
+// whole; rows are independent, so the pages are the same arithmetic)
 inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int C, float beta) {
   const int Hd = p.dim("gate_projection/weight", 0);
-  float* g = tmpf(rows * Hd); float* v = tmpf(rows * Hd);
-  lin(x, p("gate_projection/weight"), g, rows, C, Hd);
-  lin(x, p("value_projection/weight"), v, rows, C, Hd);
-  gate(g, g, v, rows * Hd, 1);
-  lin(g, p("output_projection/weight"), out, rows, Hd, C, nullptr, beta);
+  const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)128 << 20) / Hd));
+  float* g = tmpf(std::min(rows, page) * Hd); float* v = tmpf(std::min(rows, page) * Hd);
+  for (size_t r0 = 0; r0 < rows; r0 += page) {
+    const size_t n = std::min(page, rows - r0);
+    lin(x + r0 * C, p("gate_projection/weight"), g, n, C, Hd);
+    lin(x + r0 * C, p("value_projection/weight"), v, n, C, Hd);
+    gate(g, g, v, n * Hd, 1);
+    lin(g, p("output_projection/weight"), out + r0 * C, n, Hd, C, nullptr, beta);
+  }
   fr(g); fr(v);
 }
 // MoETransition (unconditioned), residual: x += MoE(LN(x * valid)); groups / valid repeat with period gRows.
@@ -144,14 +150,18 @@ inline void triMult(const L& p, float* z, int T, int C, const float* mask2, bool
   if (outgoing) { perm(lh, a, Hm, T, T, 1, (long long)T * Hm, Hm); perm(rh, b, Hm, T, T, 1, (long long)T * Hm, Hm); }
   else { perm(lh, a, Hm, T, T, 1, Hm, (long long)T * Hm); perm(rh, b, Hm, T, T, 1, Hm, (long long)T * Hm); }
   bgemm(lh, rh, ag, T, T, T, Hm, P, P, P, true);
-  perm(a, ag, T, T, Hm, T, 1, (long long)T * T);                          // u[i][j][h]
+  fr(lh); fr(rh); fr(b);                                                   // (each freed as it is done with: the pair-
+  perm(a, ag, T, T, Hm, T, 1, (long long)T * T);                          //  sized buffers bound the longest input)
+  fr(ag);                                                                  // u[i][j][h]
   ln(a, a, P, Hm, p("output_norm/weight"), p("output_norm/bias"));
   float* o = tmpf(P * C);
   lin(a, p("output_projection/weight"), o, P, Hm, C);
+  fr(a);
   float* g = tmpf(P * C);
   lin(x, p("gate_projection/weight"), g, P, C, C);
+  fr(x);
   mulSigPeriodK<<<blocks(P * C), 256, 0, STREAM>>>(z, o, g, P, C, P, 1);
-  fr(g); fr(x); fr(a); fr(ag); fr(b); fr(lh); fr(rh); fr(o);
+  fr(g); fr(o);
 }
 // TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k]
 inline void triAttnStart(const L& p, float* z, int T, int C, const float* mask2, int H, float* zOut) {
@@ -159,10 +169,16 @@ inline void triAttnStart(const L& p, float* z, int T, int C, const float* mask2,
   float* x = tmpf(P * C); float* bias = tmpf(P * H); float* upd = tmpf(P * C);
   ln(z, x, P, C, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(x, p("bias_projection/weight"), bias, P, C, H);
-  AttnP ap = noBias();
-  ap.bias = bias; ap.bP = 1; ap.bB = 0; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
-  ap.mask = mask2; ap.mP = T; ap.mB = T; ap.mQ = 0; ap.mK = 1;
-  mha(p.sub("attention/projection"), x, x, T, T, T, C, C, H, ap, upd);
+  // rows i a block at a time (the projections' q, k, v, gate and output ~0.25 GB each): rows are independent
+  const int rowsAt = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)64 << 20) / ((size_t)T * C)));
+  for (int b0 = 0; b0 < T; b0 += rowsAt) {
+    const int nb = std::min(rowsAt, T - b0);
+    AttnP ap = noBias();
+    ap.bias = bias; ap.bP = 1; ap.bB = 0; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
+    ap.mask = mask2 ? mask2 + (size_t)b0 * T : nullptr; ap.mP = nb; ap.mB = T; ap.mQ = 0; ap.mK = 1;
+    const float* xb = x + (size_t)b0 * T * C;
+    mha(p.sub("attention/projection"), xb, xb, nb, T, T, C, C, H, ap, upd + (size_t)b0 * T * C);
+  }
   add(zOut, upd, P * C);
   fr(x); fr(bias); fr(upd);
 }

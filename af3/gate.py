@@ -119,7 +119,10 @@ def cases():
     out.append(("ofold-dna-duplex", "ofold", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None,
                 "DA,DC,DG,DT"))
     out.append(("ofold-5caj-msa", "ofold", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
-    out.append(("ofold-5caj-template", "ofold", [f"--job={ofold_template_job(seq, a3m)}"], [], [crystal_5caj, "A"]))
+    # (at its own 10 passes: at the page's 4 the job's seed 42 lands at 2.2 A where seeds 1-3 are 0.4-0.6 - the
+    # template's pull needs the recycles, and at 10 it is 0.22)
+    out.append(("ofold-5caj-template", "ofold", [f"--job={ofold_template_job(seq, a3m)}"], ["--recycles=9"],
+                [crystal_5caj, "A"]))
     out.append(("ofold-1brs", "ofold", [f"--sequence={chain_sequence(crystal_1brs, 'A')}:{chain_sequence(crystal_1brs, 'D')}"],
                 [], [crystal_1brs]))   # checked in: when it lived in the ignored oracle-dumps/ and went
     # missing, this case was skipped in silence - and that is how a scratch-sharing bug that cost 10 pLDDT on a deep

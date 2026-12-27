@@ -332,6 +332,8 @@ compilation. `cf-af3` was measured on 2026-11-30 and the references in November 
   past its trunk on ~2 structural tokens a residue: OpenDDE-v2 takes about 1,450 residues on a 40 GB A100 (CASP17 9oef)
   and about 2,900 on a 96 GB card - CASP17 9yrb (2,224 residues, 4,184 structural tokens) folded on an RTX PRO 6000 in
   34 minutes at OpenDDE's own settings (5 seeds x 5 samples), where OpenDDE 2.0.0 runs out of memory on the same card.
+  OFold takes about 1,200 tokens on a 40 GB A100 (its float32 weights hold 9.2 GB of the card, and it has none of the
+  large-input paths); past that it runs out of memory with a sentence after the weights are up, not before.
 - For large folds, use 100 diffusion steps: at 25 the sampler is not converged past ~2,000 tokens.
 - A refusal is one line, `Error: ...`, and a nonzero exit: an unknown model or flag, a job the reader cannot take, a
   flag the input cannot use.

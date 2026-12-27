@@ -2623,3 +2623,112 @@ Gate cases (af3/gate.py, 4 passes, one sample; recorded after the fix, which mov
 
 Not verified: an input that clashes (the chain-pair has_clash and its ranking penalty), and the gamma cutoff, which only
 acts past 1,400 tokens.
+
+## OFold: its own network, held to genuine OFold and colabfold-jax (2026-12-27)
+
+OFold (OTeam-AI4S, `ofold-high`, code 6b2beaf; AGPL-3.0, redistributed with the OFold authors' permission) is not an
+AlphaFold 3 branch: every transition is a mixture of experts (64 experts and a shared one, the top seven chosen by a
+sigmoid router whose bias is per routing group - 14 groups by modality - plus a global one), the trunk is a 3-block MSA
+trunk and a 32-block Pairformer ("OFormer"), and the denoiser has a 24-block token refiner between its atom encoder and
+decoder, each with MoE transitions. `cf-af3 --model=ofold` (`--family=ofold` on an input directory) runs it from
+`src/ofold.cuh` (the driver), `ofold_ops.cuh` (dense ops, attention), `ofold_moe.cuh` (routing and grouped expert
+GEMMs), and `ofold_net*.cuh` (the network), on its own features (`cpp/featurise/ofold_features.h`). The weights are
+af3-any-model's `ofold/ofold.bin.zst` (float32, 9.1 GB; HF 254b52fa), resident in float32 on the card (about 9.2 GB).
+
+**Featurisation.** `cpp/featurise/ofold_features.h` against colabfold-jax's `ofold` featuriser (PR #89, 587aadda) on 22
+jobs (6MRR, 1BRS A:D, 5CAJ A with its 7,907-row alignment, the same with itself as a template, 6MRR + GOL, a DNA
+duplex, RNA, SEP, and the refusals): all 27 fields exact. Against genuine OFold the floor is the reference conformer
+positions (4.77e-7) and the template unit vectors (2.38e-7). `dev/tools/af3/ofold_batch_parity.py` is the comparison.
+Every other family's featurised output is byte-identical to before (310 files).
+
+**Network**, against genuine OFold at `--f32`, 6MRR, stage by stage (`cf-af3 <dir> --family=ofold --oracle=<dump>`).
+OFold's routing has near-ties, so two runs of the reference itself diverge from the second trunk pass on (colabfold-jax's
+parity log, section 2). Each pass therefore starts from the reference's own input to that pass (teacher forcing), and
+the heads and the denoiser context from the reference's final trunk:
+
+| seam | relRMS |
+|---|---|
+| atom-pair MoE (input embedding) | 8.0e-8 |
+| Pairformer pass 0 block 0: pair MoE routing / output | 0 of 5,038 differ / 2.8e-7 |
+| ... single MoE routing / output | 0 of 69 differ / 9.4e-8 |
+| token embedding / single init | 5.6e-8 / 5.1e-8 |
+| pass 0: MSA pair / single / pair | 2.1e-7 / 1.4e-7 / 6.8e-7 |
+| pass 1: MSA pair / single / pair | 1.9e-7 / 6.5e-5 / 4.6e-4 |
+| pass 2: MSA pair / single / pair | 6.1e-6 / 7.7e-5 / 9.4e-3 (routing near-ties, as in the reference's own reruns) |
+| distogram | 0 |
+| denoiser context: single / pair / atom conditioning | 8.5e-8 / 1.2e-7 / 7.3e-8 |
+| atom encoder / decoder pair bias | 4.3e-7 / 3.9e-7 |
+| one denoise at sigma 120 / 5 / 0.05 | 3.9e-4 / 2.1e-6 / 4.5e-8 |
+| confidence: pLDDT / PAE / PDE / resolved | 3.9e-7 / 1.6e-7 / 1.2e-7 / 3.4e-7 |
+
+The pass 1-2 numbers are the routing: a position whose seventh and eighth experts are within float error of each other
+takes either. Sigma 120 reads 3.9e-4 with the default-precision attention kernel's reordered sums (3.3e-6 with the
+earlier one-warp-a-query kernel); it is the largest-noise step, where the output is mostly the skip term.
+
+**End to end**, `cf-af3 --model=ofold --defaults` (10 passes, 5 samples, 200 steps, TF32), seeds 1-5 x 5 samples, CA
+RMSD of each sample to the crystal (`score_cuda.py`, the same scorer as genuine's and jax's numbers):
+
+| target | genuine OFold | colabfold-jax | cf-af3 |
+|---|---|---|---|
+| 6MRR | 4.09 [3.43, 4.64], pLDDT 65.3 | 3.85 [2.59, 4.70], 64.4 | 3.96 [2.84, 4.55], 65.3 |
+| 5CAJ + MSA | 1.79 [1.45, 2.29], 94.4 | 1.86 [1.42, 2.52], 94.4 | 1.80 [1.44, 2.44], 94.4 |
+| 5CAJ + MSA + self-template | 0.31 [0.21, 0.44], 96.0 | 0.32 [0.19, 0.54], 96.0 | 0.34 [0.22, 0.60], 96.0 |
+| 1BRS | 16.91 [14.28, 18.65], 38.8 | 16.45 [14.63, 17.42], 39.0 | 16.80 [14.54, 19.76], 38.6 |
+
+TM-scores: 0.467 / 0.971 / 0.997 / 0.177 (genuine 0.459 / 0.971 / 0.997 / 0.170). Backbone bonds N-CA / CA-C / C-N /
+CA-CA 1.454 / 1.520 / 1.326 / 3.794 Å on 6MRR (genuine 1.455 / 1.521 / 1.326 / 3.797).
+
+**Sampler.** The native default is the exponential update on the geometric schedule, as for every family here.
+OFold's own Karras schedule with Euler steps (`--schedule=karras --update=euler`, colabfold-jax's discretisation)
+folds to the same spread: 6MRR 4.14 [3.51, 4.91], 5CAJ + MSA 1.79 [1.44, 2.40], so the default stays.
+
+**Ligands, nucleic acids, a modified residue** (`--defaults`, seed 1, all five samples; `af3/bonds.py`, bond rms
+against the CCD's ideal): 6MRR + GOL ligand 0.018-0.026 Å, protein mainchain 0.031-0.033 / side chains 0.052-0.053;
+a 12-mer DNA duplex nucleic 0.035-0.036 Å (pLDDT 93.7); RNA (19 nt) 0.034-0.035 Å; SEP at 6MRR position 3, its
+phosphoserine's 9 bonds 0.050-0.054 Å.
+
+**Confidence and outputs** follow colabfold-jax's `_opendde_confidence`: pLDDT 50 bins over [0, 100], PAE and PDE 64
+bins over [0, 32], pTM and ipTM from AlphaFold 3's global TM term (d0 from the live tokens, anchored on tokens with
+frames), chain scores from the interface term (`cpp/featurise/ptm.h`), and AlphaFold 3's ranking (0.8 ipTM + 0.2 pTM,
+pTM alone for one chain, + 0.5 disorder - 100 clash, `cpp/af3/src/scores.cuh`). `<out>_confidences.json` and
+`<out>_summary_confidences.json` are written in cf-af3's layout; with several samples each is written as
+`_sample<k>` and the best-ranked becomes `--out`.
+
+**Speed** (A100 40 GB, TF32, `--defaults`; weights up in 7.4 s from the decompressed cache):
+
+| target | tokens | trunk (10 passes) | diffusion (5 x 200) | total |
+|---|---:|---:|---:|---:|
+| 6MRR | 68 | 1.0 s | 5.2 s | 6.6 s |
+| 1BRS | 199 | 6.8 s | 9.9 s | 17.7 s |
+| 5CAJ + MSA (7,841 rows) | 261 | 12.9 s | 12.7 s | 27.3 s |
+
+Two kernels made that: the grouped expert GEMMs on the tensor cores in TF32 (`groupedTcK`, 128 x 64 tiles, `--f32` and
+cards before sm_80 keep the float32 `groupedK`), and the attention a block of 16 queries at a time over key tiles staged
+in shared memory (`attnTileK`). 1BRS was 45.9 s (trunk 18.3 s, diffusion 26.2 s) before them.
+
+**How large a fold fits** (A100 40 GB, one pass, one sample, a random protein): 1,200 tokens fold, 1,500 do not (the
+MSA trunk's triangle attention, out of memory with a sentence after the weights are up; there is no up-front fit
+check). The weights hold 9.2 GB of the card in float32, and the pair (256 channels, float32) is a few gigabytes a
+copy past 1,000 tokens. Two pages made 1,100-1,200 fit: the confidence head's dense pair transition (2,048 wide, 10
+GB whole at 1,100 tokens) and the triangle attention's projections a block of rows at a time; the triangle
+multiplication frees each buffer when done with it. A pass is O(T^3) and slow there: 41 s at 1,200 tokens.
+
+**The fp16 and int8 blobs** (`ofold.fp16.bin.zst` 4.5 GB, `ofold.int8.bin.zst` 2.4 GB, beside the float32 one) load
+through the same path - decoded to float32 on the card, so they save the download and not memory. Against genuine at
+`--f32` they move the seams by routing flips (pass 0 pair 3.7e-2 fp16, 4.6e-2 int8; pair-MoE routing 6 and 184 of
+5,038 positions differ), but end to end they are inside the float32 spread, seeds 1-5 x 5 samples: 6MRR 3.92 [2.83,
+4.62] fp16, 4.00 [2.91, 4.57] int8; 5CAJ + MSA 1.82 [1.44, 2.44] and 1.81 [1.43, 2.43], pLDDT 94.4 both. fetch.h
+still fetches the float32 blob: which one is the default is a decision for the user.
+
+**Gate cases** (af3/gate.py; the page's 4 passes and one sample, seed 42, unless named): `ofold-6mrr` 1.566 Å,
+pLDDT 85.10, pTM 0.8355; `ofold-6mrr-gol` 0.894 Å, GOL bond rms 0.020 Å; `ofold-dna-duplex` nucleic 0.036 Å, pLDDT
+94.97; `ofold-5caj-msa` 1.544 Å, pLDDT 94.33; `ofold-5caj-template` (an AF3 job with the chain's crystal as an inline
+mmCIF template, `fixtures/ofold/5caj-a-template.cif.zst`; at `--recycles=9`, OFold's own 10 passes, because at 4 the
+job's seed 42 lands at 2.17 Å where seeds 1-3 are 0.38-0.60) 0.222 Å, pLDDT 96.06; `ofold-1brs` 11.827 Å, pLDDT
+40.67 (a complex from sequence alone: no interface, as in genuine). Each again on one resident server and in one
+`--batch`, atom for atom its cold fold.
+
+**Not ported**, as in colabfold-jax: OFold's TFG guidance and potentials, and its High-Constraint SITE/CONTACT inputs.
+Refused by name: SMILES ligands (OFold embeds them with its own RDKit pipeline), a CCD component without coordinates, a
+cyclic chain, a CIF job, and the input flags its featuriser does not read (`--template=`, `--modify=`, ...); a template
+is an AF3 job's inline mmCIF, a modified residue a job's `modifications`.

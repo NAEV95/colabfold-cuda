@@ -121,6 +121,38 @@
   "ptm": "0.8956",
   "rmsd": 1.5
  },
+ "ofold-1brs": {
+  "plddt": 40.67,
+  "ptm": "0.3551",
+  "rmsd": 11.827
+ },
+ "ofold-5caj-msa": {
+  "plddt": 94.33,
+  "ptm": "0.9595",
+  "rmsd": 1.544
+ },
+ "ofold-5caj-template": {
+  "plddt": 96.06,
+  "ptm": "0.9818",
+  "rmsd": 0.222
+ },
+ "ofold-6mrr": {
+  "plddt": 85.1,
+  "ptm": "0.8355",
+  "rmsd": 1.566
+ },
+ "ofold-6mrr-gol": {
+  "ligand": 0.02,
+  "plddt": 85.26,
+  "ptm": "0.8798",
+  "rmsd": 0.894
+ },
+ "ofold-dna-duplex": {
+  "nucleic": 0.036,
+  "plddt": 94.97,
+  "ptm": "0.5177",
+  "rmsd": null
+ },
  "openbind0-6mrr": {
   "plddt": 83.61,
   "ptm": "0.7926",

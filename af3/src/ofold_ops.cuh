@@ -326,7 +326,9 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
     float* orow = p.o + ((size_t)b * p.Lq + i) * p.ldo + (size_t)h * D;
 #pragma unroll
-    for (int c = 0; c < DP / 32; ++c) if (lane + 32 * c < D) orow[lane + 32 * c] = o[r][c] * inv;
+    for (int c = 0; c < DP / 32; ++c) {
+      if (lane + 32 * c < D) orow[lane + 32 * c] = o[r][c] * inv;
+    }
   }
 }
 inline void attention(const AttnP& p) {
