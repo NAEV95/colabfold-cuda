@@ -68,11 +68,28 @@ def chain_sequence(pdb, chain):
     return out
 
 
+def ofold_template_job(seq, a3m):
+    """5CAJ chain A with its alignment and itself as the template (fixtures/ofold/5caj-a-template.cif.zst: the chain's
+    observed residues, so query and template positions are the same), as an AlphaFold 3 job in TMP - OFold reads a
+    template from a job's inline mmCIF."""
+    os.makedirs(TMP, exist_ok=True)
+    path = os.path.join(TMP, "ofold-5caj-template.json")
+    cif = subprocess.run(["zstd", "-dqc", os.path.join(FIX, "ofold", "5caj-a-template.cif.zst")], check=True,
+                         capture_output=True, text=True).stdout
+    n = len(seq)
+    job = {"name": "ofold-5caj-template", "modelSeeds": [42], "dialect": "alphafold3", "version": 2,
+           "sequences": [{"protein": {"id": "A", "sequence": seq, "unpairedMsa": open(a3m).read(), "pairedMsa": "",
+                                      "templates": [{"mmcif": cif, "queryIndices": list(range(n)),
+                                                     "templateIndices": list(range(n))}]}}]}
+    json.dump(job, open(path, "w"))
+    return path
+
+
 def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "protenix1", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1", "helixfold3"]:
+    for model in ["af3", "protenix2", "protenix1", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1", "helixfold3", "ofold"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -92,7 +109,19 @@ def cases():
     out.append(("af3-glycan", "af3", [f"--job={os.path.join(FIX, 'af3-jobs', 'rnaseb_glycosylated.json')}"], [], None,
                 "NAG,BMA,MAN"))
     seq = chain_sequence(crystal_5caj, "A")
-    a3m = os.path.join(FIX, "5caj-a.a3m")   # checked in: when it lived in the ignored oracle-dumps/ and went
+    a3m = os.path.join(FIX, "5caj-a.a3m")
+    # OFold (--family=ofold, af3/src/ofold.cuh): its own network on its own features (cpp/featurise/ofold_features.h) -
+    # a ligand and a DNA duplex (its atom tokens and nucleic modalities, which route its mixture of experts to other
+    # groups), the MSA trunk at depth, a self-template (its template stage takes an AF3 job's inline mmCIF only), and a
+    # complex (its pair routing across chains)
+    out.append(("ofold-6mrr-gol", "ofold", [f"--sequence={SEQ_6MRR}", "--ligands=GOL"], [],
+                [os.path.join(FIX, "6mrr-crystal.pdb"), "A"], "GOL"))
+    out.append(("ofold-dna-duplex", "ofold", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None,
+                "DA,DC,DG,DT"))
+    out.append(("ofold-5caj-msa", "ofold", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    out.append(("ofold-5caj-template", "ofold", [f"--job={ofold_template_job(seq, a3m)}"], [], [crystal_5caj, "A"]))
+    out.append(("ofold-1brs", "ofold", [f"--sequence={chain_sequence(crystal_1brs, 'A')}:{chain_sequence(crystal_1brs, 'D')}"],
+                [], [crystal_1brs]))   # checked in: when it lived in the ignored oracle-dumps/ and went
     # missing, this case was skipped in silence - and that is how a scratch-sharing bug that cost 10 pLDDT on a deep
     # alignment passed this gate (af3.cu, SHARED_NESTED)
     # the MSA stack at depth (1024 of its 7907 rows, AF3's num_msa)

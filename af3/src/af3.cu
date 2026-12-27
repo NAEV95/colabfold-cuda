@@ -24,6 +24,7 @@
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
+#include "ofold.cuh"      // OFold: its own network (--family=ofold)
 
 // --samples, --seed and --seeds: read strictly, as every port reads them (cpp/featurise/run_flags.h)
 using lf::samplesFlag;
@@ -143,6 +144,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb]\n"); return 1; }
+  for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--family=ofold")) return ofo::ofoldMain(argc, argv);
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
