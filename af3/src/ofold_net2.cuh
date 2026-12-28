@@ -84,21 +84,31 @@ __global__ void rowWeightsK(const float* score, float* root, int S, int anyScori
     root[s] = w > 0.f ? sqrtf(fmaxf(w, 1.17549435e-38f)) : 0.f;
   }
 }
-// outer[i (chunk), j, h*K + k] = O[(i*K + h), (j*K + k)]
-__global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K) {
+// outer[i (chunk), j, h*K + k] = O[(i*K + h), (j*K + k)], times 1 / (count[i, j] + eps) when count is given
+__global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, const float* count = nullptr, float eps = 0.f) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)ci * T * K * K) return;
   int k = (int)(t % K); size_t r = t / K; int h = (int)(r % K); r /= K; int j = (int)(r % T); int i = (int)(r / T);
-  out[t] = O[((size_t)i * K + h) * ((size_t)T * K) + (size_t)j * K + k];
+  const float v = O[((size_t)i * K + h) * ((size_t)T * K) + (size_t)j * K + k];
+  out[t] = count ? v / (count[(size_t)i * T + j] + eps) : v;
 }
-// z[i, j] += y[i, j] / (count[i, j] + eps)
-__global__ void opmFinishK(float* z, const float* y, const float* count, size_t P, int C, float eps) {
+// z[i, j] += y[i, j] + bias / (count[i, j] + eps): the default path's finish, its sum divided before the projection
+template <class PT>
+__global__ void opmFinishMeanK(PT* z, const float* y, const float* bias, const float* count, size_t P, int C, float eps) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= P * (size_t)C) return;
-  z[t] += y[t] / (count[t / C] + eps);
+  z[t] = stf<PT>(ldf(z[t]) + y[t] + bias[t % C] / (count[t / C] + eps));
+}
+// z[i, j] += y[i, j] / (count[i, j] + eps)
+template <class PT>
+__global__ void opmFinishK(PT* z, const float* y, const float* count, size_t P, int C, float eps) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= P * (size_t)C) return;
+  z[t] = stf<PT>(ldf(z[t]) + y[t] / (count[t / C] + eps));
 }
 // PostProjectionOuterProductMean: z += out(sum_s l[s,i] (x) r[s,j]) / (count + eps); mm the row-weighted mask [S, T]
-inline void opm(const L& p, const float* m, const float* mm, const float* count, float* z, int S, int T, int Cm, int Cz) {
+template <class PT>
+inline void opm(const L& p, const float* m, const float* mm, const float* count, PT* z, int S, int T, int Cm, int Cz) {
   const int K = p.dim("left_projection/weight", 0);
   const size_t R = (size_t)S * T;
   float* x = tmpf(R * Cm); float* l = tmpf(R * K); float* r = tmpf(R * K);
@@ -112,9 +122,16 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
   for (int i0 = 0; i0 < T; i0 += ci) {
     const int n = std::min(ci, T - i0);
     gemmTN(l + (size_t)i0 * K, r, O, n * K, T * K, S, T * K, T * K, T * K);
-    opmRearrangeK<<<blocks((size_t)n * T * K * K), 256, 0, STREAM>>>(outer, O, n, T, K);
-    lin(outer, p("output_projection/weight"), y, (size_t)n * T, K * K, Cz, p("output_projection/bias"));
-    opmFinishK<<<blocks((size_t)n * T * Cz), 256, 0, STREAM>>>(z + (size_t)i0 * T * Cz, y, count + (size_t)i0 * T, (size_t)n * T, Cz, 1e-3f);
+    if (EXACT) {
+      opmRearrangeK<<<blocks((size_t)n * T * K * K), 256, 0, STREAM>>>(outer, O, n, T, K);
+      lin(outer, p("output_projection/weight"), y, (size_t)n * T, K * K, Cz, p("output_projection/bias"));
+      opmFinishK<<<blocks((size_t)n * T * Cz), 256, 0, STREAM>>>(z + (size_t)i0 * T * Cz, y, count + (size_t)i0 * T, (size_t)n * T, Cz, 1e-3f);
+    } else {   // the sum over rows divided by its count before the f16 product (a deep alignment's sum passes f16's 65504)
+      opmRearrangeK<<<blocks((size_t)n * T * K * K), 256, 0, STREAM>>>(outer, O, n, T, K, count + (size_t)i0 * T, 1e-3f);
+      lin(outer, p("output_projection/weight"), y, (size_t)n * T, K * K, Cz);
+      opmFinishMeanK<<<blocks((size_t)n * T * Cz), 256, 0, STREAM>>>(z + (size_t)i0 * T * Cz, y, p("output_projection/bias"),
+                                                                     count + (size_t)i0 * T, (size_t)n * T, Cz, 1e-3f);
+    }
   }
   fr(l); fr(r); fr(O); fr(outer); fr(y);
 }
@@ -132,10 +149,12 @@ inline void perm4(float* dst, const float* src, long long d0, long long d1, long
   if (n) perm4K<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, d3, s0, s1, s2, s3, n);
 }
 // MsaPairWeightedAveraging: m += out(gate(x) * sum_j softmax_j(pair logits[h,i,j]) v[s,j,h])
-inline void pairWeightedAverage(const L& p, float* m, const float* z, const float* mask2, int S, int T, int Cm, int Cz) {
+template <class PT>
+inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* mask2, int S, int T, int Cm, int Cz) {
+  using XT = typename XOf<PT>::T;
   const int H = p.dim("pair_projection/weight", 0), inner = p.dim("value_projection/weight", 0), hs = inner / H;
   const size_t R = (size_t)S * T, P = (size_t)T * T;
-  float* x = tmpf(R * Cm); float* v = tmpf(R * inner); float* zn = tmpf(P * Cz); float* lg = tmpf(P * H); float* w = tmpf(P * H);
+  float* x = tmpf(R * Cm); float* v = tmpf(R * inner); XT* zn = tmp<XT>(P * Cz); float* lg = tmpf(P * H); float* w = tmpf(P * H);
   ln(m, x, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
   lin(x, p("value_projection/weight"), v, R, Cm, inner);
   ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
@@ -163,7 +182,8 @@ __global__ void outerMaskK(float* mm, const float* root, const float* tokMask, i
 }
 // the per-pass MSA: rows (S of the pool), drawn on the host
 struct MsaPass { int S; int *tok, *del; int* groups; float* valid; };
-inline void msaTrunk(const Ctx& c, const MsaPass& mp, float* z, const float* emb, int Ce, int Cz, const float* mask2T) {
+template <class PT>
+inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, int Ce, int Cz, const float* mask2T) {
   const L p{"msa_trunk/"};
   const int Cm = p.dim("msa_projection/weight", 0), Wd = p.dim("msa_projection/weight", 1);
   const int S = mp.S, T = c.T;

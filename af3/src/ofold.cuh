@@ -247,7 +247,7 @@ inline void moeSeam(const std::string& tap, const L& ff) {
   if (ff.has("gate_weight")) {
     float* lg = tmpf(P * NE); int* sel = tmp<int>(P * TOPK); float* ws = tmpf(P * TOPK); int* cnt = tmp<int>(NE);
     zero(cnt, NE * 4);
-    gemm(x, ff("router/weight"), lg, P, C, NE);
+    gemmF32(x, ff("router/weight"), lg, P, C, NE);
     routeK<<<blocks(P, 128), 128, 0, STREAM>>>(lg, dg, dv, ff("routing_bias"), ff("global_routing_bias"), sel, ws, cnt, P);
     std::vector<int> hs(P * TOPK); CK(cudaMemcpy(hs.data(), sel, hs.size() * 4, cudaMemcpyDeviceToHost));
     const int* os = M.i(K + "selected"); const float* gap = M.f(K + "gap");
@@ -504,7 +504,7 @@ inline int foldOne(const Opts& o) {
       const std::string sk = "oracle/tap/single_" + std::to_string(p), zk = "oracle/tap/pair_" + std::to_string(p);
       if (M.has(sk) && M.has(zk)) {
         CK(cudaMemcpy(t.s, M.f(sk), M.len(sk) * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(t.z, M.f(zk), M.len(zk) * 4, cudaMemcpyHostToDevice));
+        upPair(t.z, t.z16, M.f(zk), M.len(zk));
       }
     }
     taps.clear();
@@ -514,14 +514,14 @@ inline int foldOne(const Opts& o) {
   printf("trunk: %zu passes in %.2f s\n", rows.size(), trunkS);
   if (oracle) {
     seam("final single", down(t.s, (size_t)c.T * t.Cs), "tap/final_single");
-    seam("final pair", down(t.z, (size_t)c.T * c.T * t.Cz), "tap/final_pair");
+    seam("final pair", downPair(t.z, t.z16, (size_t)c.T * c.T * t.Cz), "tap/final_pair");
   }
   std::vector<float> dist = distogram(c, t);
   if (oracle) seam("distogram", dist, "conf/distogram_logits");
   auto t1 = std::chrono::steady_clock::now();
   if (oracle) {   // the heads and the denoiser's context on the oracle's final trunk state
     CK(cudaMemcpy(t.s, M.f("oracle/tap/final_single"), M.len("oracle/tap/final_single") * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(t.z, M.f("oracle/tap/final_pair"), M.len("oracle/tap/final_pair") * 4, cudaMemcpyHostToDevice));
+    upPair(t.z, t.z16, M.f("oracle/tap/final_pair"), M.len("oracle/tap/final_pair"));
     dist = distogram(c, t);
     seam("distogram (oracle trunk)", dist, "conf/distogram_logits");
   }
@@ -529,7 +529,7 @@ inline int foldOne(const Opts& o) {
   const size_t Q = (size_t)c.NW * WQ * WK;
   if (oracle) {
     seam("denoiser single", down(d.single, (size_t)c.T * d.Cs), "ctx/single");
-    seam("denoiser pair", down(d.pair, (size_t)c.T * c.T * d.Cz), "ctx/pair");
+    seam("denoiser pair", downPair(d.pair, d.z16, (size_t)c.T * c.T * d.Cz), "ctx/pair");
     std::vector<float> ac = down(d.atomCond, (size_t)c.A * d.Ca);
     seam("atom conditioning", ac, "ctx/atom_conditioning");
     for (int which = 0; which < 2; ++which) {   // [W, 32, 128, nb*H] block-major against ours [nb][W*32*128][H]
@@ -541,7 +541,7 @@ inline int foldOne(const Opts& o) {
     }
     {   // the denoiser on the oracle's own context
       auto load = [&](float* dst, const std::string& k) { CK(cudaMemcpy(dst, M.f("oracle/" + k), M.len("oracle/" + k) * 4, cudaMemcpyHostToDevice)); };
-      load(d.single, "ctx/single"); load(d.pair, "ctx/pair");
+      load(d.single, "ctx/single"); upPair(d.pair, d.z16, M.f("oracle/ctx/pair"), M.len("oracle/ctx/pair"));
       std::vector<float> ac((size_t)c.AP * d.Ca, 0.f);
       std::copy(M.f("oracle/ctx/atom_conditioning"), M.f("oracle/ctx/atom_conditioning") + (size_t)c.A * d.Ca, ac.begin());
       CK(cudaMemcpy(d.atomCond, ac.data(), ac.size() * 4, cudaMemcpyHostToDevice));
@@ -601,6 +601,10 @@ inline int foldOne(const Opts& o) {
   CK(cudaStreamSynchronize(STREAM));
   const double sampleS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
   printf("diffusion: %d samples x %d steps in %.2f s\n", o.samples, o.steps, sampleS);
+  // the denoiser's context and the trunk's input pair are done with: the confidence head (a pairformer of its own) gets
+  // their bytes
+  for (void* q : {(void*)d.pair, (void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias, t.zInit}) freeOwned(q);
+  d.pair = nullptr; d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr; t.zInit = nullptr;
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
   const std::string stem = stemOf(o.out);
   const std::string tmpl = o.dir + "/pdb.template";
@@ -621,6 +625,7 @@ inline int foldOne(const Opts& o) {
       writeOfoldConfidences(stem + name, h, oo, r);
     }
   }
+  if (!std::isfinite(bestScore)) { fprintf(stderr, "ofold: no sample has a finite ranking score (the fold is not finite)\n"); lfExit(1); }
   if (o.out != "/dev/null") {
     writeOfoldPdb(tmpl, o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
     writeOfoldConfidences(o.out, h, oo, bestR);
@@ -674,6 +679,39 @@ inline bool settle(Opts& o, bool defaults, bool af3Defaults) {
 
 // cf-af3 <input dir> --family=ofold --weights=<dir> ..., `cf-af3 --job=... --model=ofold` (the standalone path hands
 // its featurised directory here with --wait-input=0), and `cf-af3 - --family=ofold --serve=<dir>` (resident)
+// the default path's weights: every float tensor's f16 mirror (what the GEMMs and the experts read), and the float32
+// copy dropped wherever a GEMM is its only reader - the experts, the larger projections (not the router: its logits
+// stay float32). 9.2 GB of float32 on the card becomes ~4.9 GB of f16
+// and ~0.1 GB of float32; --f32 keeps the float32 copy alone
+inline bool dropF32(const std::string& k) {
+  auto ends = [&](const char* s) { size_t n = strlen(s); return k.size() >= n && !k.compare(k.size() - n, n, s); };
+  auto dir = k.substr(0, k.rfind('/') + 1);
+  if (ends("/router/weight")) return false;
+  if (ends("/gate_weight") || ends("/value_weight") || ends("/output_weight")) return M.has(dir + "gate_weight");   // (the SwiGLU experts, not the atom-pair ReLU MoE)
+  if (k.find("/shared_expert/") != std::string::npos) {
+    std::string ff = k.substr(0, k.find("/shared_expert/") + 1);
+    if (!M.has(ff + "gate_weight")) return false;
+  }
+  // (a projection a kernel reads as a table - the relative-position and bond columns, the noise and distance embeddings,
+  // the reference-feature projections - is small: below 2^17 floats every one keeps its float32 copy)
+  return (ends("projection/weight") || ends("projections/weight")) && M.len(k) >= ((size_t)1 << 17);
+}
+inline void weightsF16() {
+  const std::string pre = "w/";
+  int seg = -1;
+  for (auto& [name, e] : M.index) {
+    if (e.kind != 't' || name.compare(0, pre.size(), pre)) continue;
+    HALF[name] = segmentHalf(name);
+    seg = e.seg;
+  }
+  if (seg < 0) return;
+  for (auto& [name, h] : HALF) if (dropF32(name)) F32_DROPPED.insert(name);
+  const size_t freed = compactWeights(seg, [](const std::string& k) { return F32_DROPPED.count(k) > 0; });
+  size_t halves = 0;
+  for (auto& [name, h] : HALF) halves += (M.len(name) + 7) / 8 * 8;
+  printf("weights in f16: %.2f GB (and %.2f GB of float32 kept, %.2f GB dropped)\n", halves * 2 / 1e9,
+         M.segs[seg].deviceBytes / 1e9, freed / 1e9);
+}
 inline int ofoldMain(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
@@ -706,6 +744,7 @@ inline int ofoldMain(int argc, char** argv) {
   if (!hasP("pairformer_stack/blocks/pair_attention/hidden_norm/weight")) {
     fprintf(stderr, "%s is not OFold's blob (no diffuser/~/ofold/pairformer_stack)\n", weights.c_str()); return 1;
   }
+  if (!f32) weightsF16();
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten
   auto run = [&](Opts& job, bool jobSeed, bool wait, bool forever) -> int {

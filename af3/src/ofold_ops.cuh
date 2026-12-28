@@ -1,10 +1,13 @@
 // OFold's building blocks (cf-af3 --model=ofold): the weights read straight out of af3-any-model's blob (one scope,
 // diffuser/~/ofold, OTeam's PyTorch names and (out, in) layouts - colabfold-jax's converters/ofold.py is a rename),
-// and the kernels every stage shares. float32 on the reference path (--f32); the default takes TF32 in the GEMMs.
+// and the kernels every stage shares. float32 on the reference path (--f32); the default holds the weights in f16 on the
+// card, runs the GEMMs and the experts on f16 tensor cores (float32 accumulation; the router float32 throughout) and
+// keeps the pair in bf16 (the element types below).
 // A transcription of colabfold-jax's network/ofold.py (held to genuine OFold, docs/parity_log.md there).
 #pragma once
 #include "common.cuh"
 #include <cstdint>
+#include <type_traits>
 
 namespace ofo {
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
@@ -12,25 +15,52 @@ namespace ofo {
 inline LF_TLS std::vector<void*> FOLD_OWNED;
 template <class T> T* odallocT(size_t n) { T* p = dallocT<T>(n); FOLD_OWNED.push_back((void*)p); return p; }
 inline float* odalloc(size_t n) { return odallocT<float>(n); }
+inline void freeOwned(void* p) {   // one of them early, once nothing after reads it
+  if (!p) return;
+  for (auto it = FOLD_OWNED.begin(); it != FOLD_OWNED.end(); ++it) if (*it == p) { FOLD_OWNED.erase(it); CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(p)); return; }
+}
 inline void freeFoldOwned() { CK(cudaDeviceSynchronize()); for (void* p : FOLD_OWNED) CK(cudaFree(p)); FOLD_OWNED.clear(); }
 
 
 // ---------------------------------------------------------------- weights
 inline const std::string SCOPE = "w/diffuser/~/ofold/";
 inline bool hasP(const std::string& n) { return M.has(SCOPE + n); }
-inline const float* P_(const std::string& n) { return W(SCOPE + n); }
+// a weight as the network reads it: its float32 copy (`f`, null once dropped from the card) and, on the default path,
+// its f16 mirror (`h`, what the GEMMs read). Read as a float pointer (a LayerNorm's weight, a table a kernel indexes) it
+// must still have its float32 copy: a dropped one is refused by name rather than read
+struct Wp {
+  const float* f = nullptr; const half* h = nullptr; const std::string* name = nullptr;
+  Wp() = default;
+  Wp(std::nullptr_t) {}
+  Wp(const float* f_, const half* h_, const std::string* n_) : f(f_), h(h_), name(n_) {}
+  operator const float*() const {
+    if (!f && h) { fprintf(stderr, "ofold: %s is held in f16 alone and was read as float32\n", name ? name->c_str() : "a weight"); lfExit(1); }
+    return f;
+  }
+  template <class I> Wp operator+(I o) const { return {f ? f + o : nullptr, h ? h + o : nullptr, name}; }
+};
+// the f16 mirrors (default path): every float tensor of the blob, built once at load, and the names whose float32 copy
+// was then dropped (WEIGHTS_F16 in ofold.cuh)
+inline LF_TLS std::map<std::string, const half*> HALF;
+inline LF_TLS std::set<std::string> F32_DROPPED;
+inline Wp P_(const std::string& n) {
+  const std::string k = SCOPE + n;
+  auto h = HALF.find(k);
+  if (h == HALF.end()) return {W(k), nullptr, nullptr};
+  return {F32_DROPPED.count(k) ? nullptr : W(k), h->second, &h->first};
+}
 inline int dimP(const std::string& n, int k) { return (int)M.meta(SCOPE + n + "#" + std::to_string(k)); }
 inline size_t lenP(const std::string& n) { return M.len(SCOPE + n); }
 // layer l of a stacked tensor ([layers, ...])
-inline const float* PL(const std::string& n, int l) { return P_(n) + (size_t)l * (lenP(n) / (size_t)dimP(n, 0)); }
+inline Wp PL(const std::string& n, int l) { return P_(n) + (size_t)l * (lenP(n) / (size_t)dimP(n, 0)); }
 // a layer's view: a name under prefix p, of layer l (l < 0: unstacked)
 struct L {
   std::string p; int l = -1;
   L sub(const std::string& s) const { return {p + s + "/", l}; }
-  const float* operator()(const std::string& n) const { return l < 0 ? P_(p + n) : PL(p + n, l); }
+  Wp operator()(const std::string& n) const { return l < 0 ? P_(p + n) : PL(p + n, l); }
   bool has(const std::string& n) const { return hasP(p + n); }
   int dim(const std::string& n, int k) const { return dimP(p + n, l < 0 ? k : k + 1); }
-  const float* opt(const std::string& n) const { return has(n) ? (*this)(n) : nullptr; }
+  Wp opt(const std::string& n) const { return has(n) ? (*this)(n) : Wp(); }
 };
 
 // ---------------------------------------------------------------- temporaries (stream-ordered)
@@ -45,9 +75,26 @@ inline float* tmpf(size_t n) { return tmp<float>(n); }
 template <class T> inline void fr(T*& p) { if (p) CK(cudaFreeAsync(p, STREAM)); p = nullptr; }
 inline void zero(void* p, size_t bytes) { CK(cudaMemsetAsync(p, 0, bytes, STREAM)); }
 inline void copyD(float* d, const float* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * 4, cudaMemcpyDeviceToDevice, STREAM)); }
+template <class T> inline void copyT(T* d, const T* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * sizeof(T), cudaMemcpyDeviceToDevice, STREAM)); }
+
+// ---------------------------------------------------------------- element types
+// The default path keeps the trunk's pair (and the recycled pair, the conditioner's pair, the confidence head's) in bf16,
+// AlphaFold 3's activation precision, and hands a GEMM its LayerNorm's output in f16; --f32 keeps both in float32. A
+// pair stage is written once over PT (float or bf16) with XT, its GEMM input, float or half alongside
+using bf16 = __nv_bfloat16;
+__device__ __forceinline__ float ldf(float v) { return v; }
+__device__ __forceinline__ float ldf(half v) { return __half2float(v); }
+__device__ __forceinline__ float ldf(bf16 v) { return __bfloat162float(v); }
+template <class T> __device__ __forceinline__ T stf(float v);
+template <> __device__ __forceinline__ float stf<float>(float v) { return v; }
+template <> __device__ __forceinline__ half stf<half>(float v) { return __float2half_rn(v); }
+template <> __device__ __forceinline__ bf16 stf<bf16>(float v) { return __float2bfloat16_rn(v); }
+template <class P> struct XOf { using T = half; };
+template <> struct XOf<float> { using T = float; };
 
 // ---------------------------------------------------------------- GEMM, row-major, torch weights
-// Y[rows, out] = X[rows, in] W[out, in]^T (+ bias) + beta Y; TF32 unless EXACT
+// Y[rows, out] = X[rows, in] W[out, in]^T (+ bias) + beta Y; TF32 unless EXACT (the activations' own products - attention,
+// the triangle's contraction, the outer product - on the default path; a weight's GEMM takes the f16 one below)
 inline bool EXACT = false;
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
                  float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0);
@@ -71,6 +118,52 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
                       &beta, Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
   if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+}
+// the default path's GEMM: the weight's f16 mirror, X in f16 (a LayerNorm's output written so) or converted a page at a
+// time from float or bf16, float32 accumulation and output. --f32 takes the float32 weight and a float X alone
+template <class TX>
+__global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size_t rows, int in, int ldx) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)in) return;
+  y[t] = __float2half_rn(ldf(x[(t / in) * ldx + t % in]));
+}
+template <class TX>
+inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
+                 float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0) {
+  if constexpr (std::is_same_v<TX, float>) {
+    if (EXACT || !w.h) { gemm(X, (const float*)w, Y, rows, in, out, bias, beta, ldx, ldy, ldw); return; }
+  } else {
+    if (EXACT || !w.h) { fprintf(stderr, "ofold: a narrow GEMM input on the float32 path (%s)\n", w.name ? w.name->c_str() : "?"); lfExit(1); }
+  }
+  if (!rows || !out) return;
+  const float one = 1.f;
+  ldx = ldx ? ldx : in; ldy = ldy ? ldy : out; ldw = ldw ? ldw : in;
+  if constexpr (std::is_same_v<TX, half>) {
+    const size_t step = (size_t)1 << 30;
+    for (size_t r0 = 0; r0 < rows; r0 += step) {
+      const int n = (int)std::min(step, rows - r0);
+      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &one, w.h, CUDA_R_16F, ldw, X + r0 * ldx, CUDA_R_16F, ldx, &beta,
+                      Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+  } else {
+    const size_t page = std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / in));   // (the f16 copy of X, ~128 MB)
+    half* xh = tmp<half>(page * in);
+    for (size_t r0 = 0; r0 < rows; r0 += page) {
+      const size_t n = std::min(page, rows - r0);
+      toHalfRowsK<<<blocks(n * in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)n, in, &one, w.h, CUDA_R_16F, ldw, xh, CUDA_R_16F, in, &beta,
+                      Y + r0 * ldy, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    fr(xh);
+  }
+  if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+}
+// the router's logits: float32 on every path (routing near-ties are what a narrower product would move)
+inline void gemmF32(const float* X, const float* Wt, float* Y, size_t rows, int in, int out) {
+  if (!rows || !out) return;
+  const float one = 1.f, zero_ = 0.f;
+  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &one, Wt, CUDA_R_32F, in, X, CUDA_R_32F, in, &zero_, Y,
+                  CUDA_R_32F, out, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
 }
 // C[b] (m x n, row-major, ldc) = A[b] (m x k, lda) B[b] (k x n, ldb) (transB: B[b] is n x k) - strided batch
 inline void bgemm(const float* A, const float* B, float* C, int m, int n, int k, int batch, long long sA, long long sB,
@@ -96,29 +189,31 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
 
 // ---------------------------------------------------------------- LayerNorm (torch: biased variance, eps 1e-5)
 // y = (x - mean) rsqrt(var + eps) (* w) (+ b); a warp a row
-__global__ void lnK(const float* __restrict__ x, float* __restrict__ y, size_t rows, int C, int ldx, int ldy,
+template <class TI, class TO>
+__global__ void lnK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C, int ldx, int ldy,
                     const float* __restrict__ w, const float* __restrict__ b, float eps) {
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
-  const float* xr = x + r * ldx;
+  const TI* xr = x + r * ldx;
   float s = 0.f;
-  for (int c = lane; c < C; c += 32) s += xr[c];
+  for (int c = lane; c < C; c += 32) s += ldf(xr[c]);
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   const float mu = s / C;
   float v = 0.f;
-  for (int c = lane; c < C; c += 32) { float d = xr[c] - mu; v += d * d; }
+  for (int c = lane; c < C; c += 32) { float d = ldf(xr[c]) - mu; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   const float inv = rsqrtf(v / C + eps);
-  float* yr = y + r * ldy;
+  TO* yr = y + r * ldy;
   for (int c = lane; c < C; c += 32) {
-    float t = (xr[c] - mu) * inv;
+    float t = (ldf(xr[c]) - mu) * inv;
     if (w) t *= w[c];
     if (b) t += b[c];
-    yr[c] = t;
+    yr[c] = stf<TO>(t);
   }
 }
-inline void ln(const float* x, float* y, size_t rows, int C, const float* w = nullptr, const float* b = nullptr,
+template <class TI, class TO>
+inline void ln(const TI* x, TO* y, size_t rows, int C, const float* w = nullptr, const float* b = nullptr,
                int ldx = 0, int ldy = 0, float eps = 1e-5f) {
   if (!rows) return;
   lnK<<<blocks(rows * 32), 256, 0, STREAM>>>(x, y, rows, C, ldx ? ldx : C, ldy ? ldy : C, w, b, eps);
@@ -149,11 +244,13 @@ __global__ void scaleRowsK(float* y, const float* x, const float* s, size_t rows
 inline void scaleRows(float* y, const float* x, const float* s, size_t rows, int C, bool acc = false) {
   if (rows) scaleRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, s, rows, C, acc ? 1 : 0);
 }
-__global__ void addK(float* y, const float* x, size_t n, float a) {
+template <class TY, class TX>
+__global__ void addK(TY* y, const TX* x, size_t n, float a) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] += a * x[t];
+  if (t < n) y[t] = stf<TY>(ldf(y[t]) + a * ldf(x[t]));
 }
-inline void add(float* y, const float* x, size_t n, float a = 1.f) { if (n) addK<<<blocks(n), 256, 0, STREAM>>>(y, x, n, a); }
+template <class TY, class TX>
+inline void add(TY* y, const TX* x, size_t n, float a = 1.f) { if (n) addK<<<blocks(n), 256, 0, STREAM>>>(y, x, n, a); }
 __global__ void reluK(float* y, const float* x, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = fmaxf(x[t], 0.f);
@@ -166,14 +263,16 @@ __global__ void mulSigK(float* y, const float* g, size_t n) {
 }
 inline void mulSig(float* y, const float* g, size_t n) { if (n) mulSigK<<<blocks(n), 256, 0, STREAM>>>(y, g, n); }
 // a strided copy: dst (contiguous over d0 x d1 x d2) [i0, i1, i2] = src[i0 s0 + i1 s1 + i2 s2]
-__global__ void permK(float* dst, const float* src, long long d1, long long d2, long long s0, long long s1, long long s2,
+template <class TD, class TS>
+__global__ void permK(TD* dst, const TS* src, long long d1, long long d2, long long s0, long long s1, long long s2,
                       size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   long long i2 = t % d2, r = t / d2, i1 = r % d1, i0 = r / d1;
-  dst[t] = src[i0 * s0 + i1 * s1 + i2 * s2];
+  dst[t] = stf<TD>(ldf(src[i0 * s0 + i1 * s1 + i2 * s2]));
 }
-inline void perm(float* dst, const float* src, long long d0, long long d1, long long d2, long long s0, long long s1,
+template <class TD, class TS>
+inline void perm(TD* dst, const TS* src, long long d0, long long d1, long long d2, long long s0, long long s1,
                  long long s2) {
   size_t n = (size_t)(d0 * d1 * d2);
   if (n) permK<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, s0, s1, s2, n);
@@ -208,6 +307,7 @@ struct AttnP {
   int B, Lq, Lk, H, D;
   long long ldq, ldk, ldv, ldo;            // per position (row) strides; head h at +h*D
   const float* bias; int bP; long long bB, bH, bQ, bK;
+  const half* biasH;                       // (or the bias in f16: the token refiner's, on the default path)
   const float* mask; int mP; long long mB, mQ, mK;   // 1 keep, 0 masked
 };
 __global__ void __launch_bounds__(128) attnK(AttnP p) {
@@ -221,7 +321,9 @@ __global__ void __launch_bounds__(128) attnK(AttnP p) {
   float q0 = lane < p.D ? qr[lane] : 0.f, q1 = lane + 32 < p.D ? qr[lane + 32] : 0.f;
   const float* kb = p.k + (size_t)b * p.Lk * p.ldk + (size_t)h * p.D;
   const float* vb = p.v + (size_t)b * p.Lk * p.ldv + (size_t)h * p.D;
-  const float* biasRow = p.bias ? p.bias + (long long)(b % p.bP) * p.bB + h * p.bH + (long long)i * p.bQ : nullptr;
+  const long long bo = (long long)(b % p.bP) * p.bB + h * p.bH + (long long)i * p.bQ;
+  const float* biasRow = p.bias ? p.bias + bo : nullptr;
+  const half* biasRowH = p.biasH ? p.biasH + bo : nullptr;
   const float* maskRow = p.mask ? p.mask + (long long)(b % p.mP) * p.mB + (long long)i * p.mQ : nullptr;
   float m = -1e30f, l = 0.f, o0 = 0.f, o1 = 0.f;
   for (int j0 = 0; j0 < p.Lk; j0 += 32) {
@@ -234,7 +336,7 @@ __global__ void __launch_bounds__(128) attnK(AttnP p) {
       float qd = __shfl_sync(0xffffffffu, d < 32 ? q0 : q1, d & 31);
       acc += qd * kr[d];
     }
-    const float s = valid ? acc * scale + (biasRow ? biasRow[(long long)jj * p.bK] : 0.f) : -INFINITY;
+    const float s = valid ? acc * scale + (biasRow ? biasRow[(long long)jj * p.bK] : biasRowH ? __half2float(biasRowH[(long long)jj * p.bK]) : 0.f) : -INFINITY;
     float mx = s;
     for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     const float mNew = fmaxf(m, mx);
@@ -278,12 +380,14 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
   const float* kb = p.k + (size_t)b * p.Lk * p.ldk + (size_t)h * D;
   const float* vb = p.v + (size_t)b * p.Lk * p.ldv + (size_t)h * D;
   float m[2], l[2], o[2][DP / 32];
-  const float* biasRow[2]; const float* maskRow[2];
+  const float* biasRow[2]; const half* biasRowH[2]; const float* maskRow[2];
   for (int r = 0; r < 2; ++r) {
     const int i = min(i0 + warp * 2 + r, p.Lq - 1);
     m[r] = -1e30f; l[r] = 0.f;
     for (int c = 0; c < DP / 32; ++c) o[r][c] = 0.f;
-    biasRow[r] = p.bias ? p.bias + (long long)(b % p.bP) * p.bB + h * p.bH + (long long)i * p.bQ : nullptr;
+    const long long bo = (long long)(b % p.bP) * p.bB + h * p.bH + (long long)i * p.bQ;
+    biasRow[r] = p.bias ? p.bias + bo : nullptr;
+    biasRowH[r] = p.biasH ? p.biasH + bo : nullptr;
     maskRow[r] = p.mask ? p.mask + (long long)(b % p.mP) * p.mB + (long long)i * p.mQ : nullptr;
   }
   for (int j0 = 0; j0 < p.Lk; j0 += AK) {
@@ -302,7 +406,7 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
 #pragma unroll
       for (int d = 0; d < DP; ++d) acc += Qs[qr][d] * Ks[lane][d];
       const bool valid = j < p.Lk && (!maskRow[r] || maskRow[r][(long long)jj * p.mK] != 0.f);
-      const float sc = valid ? acc + (biasRow[r] ? biasRow[r][(long long)jj * p.bK] : 0.f) : -INFINITY;
+      const float sc = valid ? acc + (biasRow[r] ? biasRow[r][(long long)jj * p.bK] : biasRowH[r] ? __half2float(biasRowH[r][(long long)jj * p.bK]) : 0.f) : -INFINITY;
       float mx = sc;
       for (int w = 16; w; w >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, w));
       const float mNew = fmaxf(m[r], mx);

@@ -43,7 +43,7 @@ search). See the [top README](../README.md#what-you-need).
 | `openfold3` | OpenFold3 preview-2 (OpenFold3 0.4.5) | 352 MB | OpenBind-0's network with its own weights; the token transformer's pair LayerNorm per block, the column attention's pair bias transposed, and an alignment's repeated rows kept |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 | `helixfold3` | HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights; **non-commercial** (NC-SA): its code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows)) | 357 MB | its own template embedder (108 channels), RoPE in the diffusion transformer and its atom attention, an atom-level confidence head that re-encodes the sampled atoms, 4,096 MSA rows, 10 passes with `--defaults`; writes an OXT only at a chain's last residue and an OP3 only at its first, and ranks by 0.8 ipTM + 0.2 pTM - has_clash. Proteins, DNA, RNA, CCD ligands, alignments and templates; a modified residue, an `X`, a SMILES ligand, a free standard residue as a ligand and chains out of its order (protein, RNA, DNA) are refused by name |
-| `ofold` | OFold (OTeam-AI4S, ofold-high; AGPL-3.0, redistributed with the OFold authors' permission) | 9.1 GB | its own network, not an AlphaFold 3 branch (`src/ofold*.cuh`): mixture-of-experts transitions throughout (64 experts and a shared one, seven chosen by a sigmoid router with per-modality routing biases), a 3-block MSA trunk, a 32-block Pairformer and a 24-block token refiner; its own input features (`cpp/featurise/ofold_features.h`); float32 weights, about 9 GB on the card; 10 passes with `--defaults`; the default precision is TF32 (`--f32` for float32). Proteins, DNA, RNA, CCD ligands, and in an AF3 job modified residues, covalent bonds (`bondedAtomPairs`) and templates as inline mmCIF; alignments. A SMILES ligand, a CCD component without coordinates, a cyclic chain, a CIF job, `--template=` and `--modify=` are refused by name. OFold's guidance potentials and its SITE/CONTACT constraints are not ported |
+| `ofold` | OFold (OTeam-AI4S, ofold-high; AGPL-3.0, redistributed with the OFold authors' permission) | 9.1 GB | its own network, not an AlphaFold 3 branch (`src/ofold*.cuh`): mixture-of-experts transitions throughout (64 experts and a shared one, seven chosen by a sigmoid router with per-modality routing biases), a 3-block MSA trunk, a 32-block Pairformer and a 24-block token refiner; its own input features (`cpp/featurise/ofold_features.h`); by default f16 weights on the card (4.9 GB) with float32 accumulation, a bf16 pair and float32 routing (`--f32` for float32 throughout: float32 weights, 9.2 GB); 10 passes with `--defaults`. Proteins, DNA, RNA, CCD ligands, and in an AF3 job modified residues, covalent bonds (`bondedAtomPairs`) and templates as inline mmCIF; alignments. A SMILES ligand, a CCD component without coordinates, a cyclic chain, a CIF job, `--template=` and `--modify=` are refused by name. OFold's guidance potentials and its SITE/CONTACT constraints are not ported |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
@@ -269,7 +269,7 @@ structures. The table gives the relative error of the trunk's pair output agains
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
 | HelixFold3 (against colabfold-jax) | 1.4e-3 | 1.440 Å |
-| OFold (against genuine OFold, each pass from the reference's input) | 2.1e-7 to 7.0e-7 (pass 0) | 3.96 Å over five seeds x five samples (genuine 4.09) |
+| OFold (against genuine OFold at `--f32`, each pass from the reference's input) | 2.1e-7 to 7.0e-7 (pass 0) | 3.98 Å over five seeds x five samples (genuine 4.09) |
 | Helico (against its own PyTorch modules) | 9.6e-7 | 1.109 Å |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single
@@ -332,7 +332,7 @@ compilation. `cf-af3` was measured on 2026-11-30 and the references in November 
   past its trunk on ~2 structural tokens a residue: OpenDDE-v2 takes about 1,450 residues on a 40 GB A100 (CASP17 9oef)
   and about 2,900 on a 96 GB card - CASP17 9yrb (2,224 residues, 4,184 structural tokens) folded on an RTX PRO 6000 in
   34 minutes at OpenDDE's own settings (5 seeds x 5 samples), where OpenDDE 2.0.0 runs out of memory on the same card.
-  OFold takes about 1,200 tokens on a 40 GB A100 (its float32 weights hold 9.2 GB of the card, and it has none of the
+  OFold takes about 2,000 tokens on a 40 GB A100 (its f16 weights hold 4.9 GB of the card, and it has none of the
   large-input paths); past that it runs out of memory with a sentence after the weights are up, not before.
 - For large folds, use 100 diffusion steps: at 25 the sampler is not converged past ~2,000 tokens.
 - A refusal is one line, `Error: ...`, and a nonzero exit: an unknown model or flag, a job the reader cannot take, a

@@ -35,7 +35,8 @@ struct Ctx {
 };
 
 // ---------------------------------------------------------------- the shared pieces
-inline void lin(const float* x, const float* w, float* y, size_t rows, int in, int out, const float* b = nullptr, float beta = 0.f) {
+template <class TX>
+inline void lin(const TX* x, const Wp& w, float* y, size_t rows, int in, int out, const float* b = nullptr, float beta = 0.f) {
   gemm(x, w, y, rows, in, out, b, beta);
 }
 // AdaptiveLayerNorm: sigmoid(scale + scale_bias) * LN(x) + shift, (scale, shift) = proj(LN_w(c)); c rows repeat with period cRows
@@ -55,19 +56,37 @@ inline void adaLN(const L& p, const float* x, size_t rows, int C, const float* c
   fr(cn); fr(ss); fr(xn);
 }
 // y[r] (+)= x[r] * sigmoid(g[r % gRows])
-__global__ void mulSigPeriodK(float* y, const float* x, const float* g, size_t rows, int C, size_t gRows, int acc) {
+template <class TY>
+__global__ void mulSigPeriodK(TY* y, const float* x, const float* g, size_t rows, int C, size_t gRows, int acc) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   float v = x[t] * sigm(g[(t / C % gRows) * C + t % C]);
-  y[t] = acc ? y[t] + v : v;
+  y[t] = stf<TY>(acc ? ldf(y[t]) + v : v);
+}
+// z += x W^T: in the GEMM itself on a float32 z, through a float32 product and one add on a bf16 one
+template <class PT, class TX>
+inline void linInto(const TX* x, const Wp& w, PT* z, size_t rows, int in, int out) {
+  if constexpr (std::is_same_v<PT, float>) gemm(x, w, z, rows, in, out, nullptr, 1.f);
+  else {
+    const size_t page = std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / out));
+    float* y = tmpf(std::min(rows, page) * out);
+    for (size_t r0 = 0; r0 < rows; r0 += page) {
+      const size_t n = std::min(page, rows - r0);
+      gemm(x + r0 * in, w, y, n, in, out);
+      add(z + r0 * out, y, n * out);
+    }
+    fr(y);
+  }
 }
 // x where valid (rows) else 0
-__global__ void maskRowsK(float* y, const float* x, const float* valid, size_t rows, int C, size_t vRows) {
+template <class TY, class TX>
+__global__ void maskRowsK(TY* y, const TX* x, const float* valid, size_t rows, int C, size_t vRows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
-  y[t] = valid[(t / C) % vRows] != 0.f ? x[t] : 0.f;
+  y[t] = stf<TY>(valid[(t / C) % vRows] != 0.f ? ldf(x[t]) : 0.f);
 }
-inline void maskRows(float* y, const float* x, const float* valid, size_t rows, int C, size_t vRows = 0) {
+template <class TY, class TX>
+inline void maskRows(TY* y, const TX* x, const float* valid, size_t rows, int C, size_t vRows = 0) {
   if (rows) maskRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, valid, rows, C, vRows ? vRows : rows);
 }
 // SwiGluFeedForward (dense): x += output(silu(gate x) * value x)
@@ -88,18 +107,28 @@ inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int
 }
 // MoETransition (unconditioned), residual: x += MoE(LN(x * valid)); groups / valid repeat with period gRows.
 // A stack built without experts (the confidence head's) is a plain Transition: x += SwiGLU(LN(x)), no mask.
-inline void moeTransition(const L& p, float* x, size_t rows, int C, const int* groups, const float* valid) {
-  float* h = tmpf(rows * C);
-  if (!p.has("feed_forward/router/weight")) {
-    ln(x, h, rows, C, p("input_norm/weight"), p.opt("input_norm/bias"));
-    swigluDense(p.sub("feed_forward"), h, x, rows, C, 1.f);
-    fr(h); return;
+// (rows a page at a time, each ~0.5 GB of float32 - positions are routed and transformed independently - so a pair
+// transition holds no whole-pair float32 copy; on a float32 x the dense form accumulates in its GEMM as before)
+template <class TX>
+inline void moeTransition(const L& p, TX* x, size_t rows, int C, const int* groups, const float* valid) {
+  const size_t page = std::max<size_t>(65536, std::min<size_t>(rows, ((size_t)128 << 20) / C));
+  float* h = tmpf(std::min(rows, page) * C);
+  const bool dense = !p.has("feed_forward/router/weight");
+  float* o = dense && std::is_same_v<TX, float> ? nullptr : tmpf(std::min(rows, page) * C);
+  for (size_t r0 = 0; r0 < rows; r0 += page) {
+    const size_t n = std::min(page, rows - r0);
+    TX* xp = x + r0 * C;
+    if (dense) {
+      ln(xp, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+      if constexpr (std::is_same_v<TX, float>) swigluDense(p.sub("feed_forward"), h, xp, n, C, 1.f);
+      else { swigluDense(p.sub("feed_forward"), h, o, n, C, 0.f); add(xp, o, n * C); }
+      continue;
+    }
+    maskRows(h, xp, valid + r0, n, C);
+    ln(h, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+    moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);   // (a routed transition always has its mask)
+    add(xp, o, n * C);
   }
-  float* o = tmpf(rows * C);
-  maskRows(h, x, valid, rows, C);
-  ln(h, h, rows, C, p("input_norm/weight"), p.opt("input_norm/bias"));
-  moeSwiglu(p.sub("feed_forward"), h, o, rows, C, groups, valid);
-  add(x, o, rows * C);
   fr(h); fr(o);
 }
 // MoETransition (conditioned), residual: x += MoE(adaLN(x*v, c*v)) * sigmoid(gate(c*v)); c repeats with period cRows
@@ -117,7 +146,8 @@ inline void moeCondTransition(const L& p, float* x, size_t rows, int C, const fl
   fr(xm); fr(cm); fr(h); fr(g);
 }
 // multihead_attention's projections around attention(): upd[B*Lq, Cout] = out(o * sigmoid(gate(qin)))
-inline void mha(const L& a, const float* qin, const float* kvin, int B, int Lq, int Lk, int Cq, int Ckv, int H,
+template <class TX>
+inline void mha(const L& a, const TX* qin, const TX* kvin, int B, int Lq, int Lk, int Cq, int Ckv, int H,
                 AttnP ap, float* upd) {
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
   float* q = tmpf((size_t)B * Lq * inner); float* g = tmpf((size_t)B * Lq * inner);
@@ -136,10 +166,12 @@ inline void mha(const L& a, const float* qin, const float* kvin, int B, int Lq, 
 inline AttnP noBias() { AttnP p{}; p.bP = 1; p.mP = 1; return p; }
 
 // ---------------------------------------------------------------- the pair update (TrianglePairUpdateBlock)
-inline void triMult(const L& p, float* z, int T, int C, const float* mask2, bool outgoing) {
+template <class PT>
+inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool outgoing) {
+  using XT = typename XOf<PT>::T;
   const size_t P = (size_t)T * T;
   const int Hm = p.dim("left_projection/weight", 0);
-  float* x = tmpf(P * C); float* a = tmpf(P * Hm); float* ag = tmpf(P * Hm); float* b = tmpf(P * Hm);
+  XT* x = tmp<XT>(P * C); float* a = tmpf(P * Hm); float* ag = tmpf(P * Hm); float* b = tmpf(P * Hm);
   ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
   lin(x, p("left_projection/weight"), a, P, C, Hm); lin(x, p("left_gate_projection/weight"), ag, P, C, Hm);
   gateK<<<blocks(P * Hm), 256, 0, STREAM>>>(a, ag, a, P * Hm, 0, mask2, Hm);
@@ -149,63 +181,83 @@ inline void triMult(const L& p, float* z, int T, int C, const float* mask2, bool
   // outgoing u[i,j] = sum_k a[i,k] b[j,k]; incoming u[i,j] = sum_k a[k,i] b[k,j]: [h][i][k] either way
   if (outgoing) { perm(lh, a, Hm, T, T, 1, (long long)T * Hm, Hm); perm(rh, b, Hm, T, T, 1, (long long)T * Hm, Hm); }
   else { perm(lh, a, Hm, T, T, 1, Hm, (long long)T * Hm); perm(rh, b, Hm, T, T, 1, Hm, (long long)T * Hm); }
-  bgemm(lh, rh, ag, T, T, T, Hm, P, P, P, true);
-  fr(lh); fr(rh); fr(b);                                                   // (each freed as it is done with: the pair-
-  perm(a, ag, T, T, Hm, T, 1, (long long)T * T);                          //  sized buffers bound the longest input)
-  fr(ag);                                                                  // u[i][j][h]
+  fr(a); fr(b);                                                            // (each freed as it is done with: the pair-
+  bgemm(lh, rh, ag, T, T, T, Hm, P, P, P, true);                          //  sized buffers bound the longest input)
+  fr(lh); fr(rh);
+  a = tmpf(P * Hm);
+  perm(a, ag, T, T, Hm, T, 1, (long long)T * T);                          // u[i][j][h]
+  fr(ag);
   ln(a, a, P, Hm, p("output_norm/weight"), p("output_norm/bias"));
-  float* o = tmpf(P * C);
-  lin(a, p("output_projection/weight"), o, P, Hm, C);
-  fr(a);
-  float* g = tmpf(P * C);
-  lin(x, p("gate_projection/weight"), g, P, C, C);
-  fr(x);
-  mulSigPeriodK<<<blocks(P * C), 256, 0, STREAM>>>(z, o, g, P, C, P, 1);
-  fr(g); fr(o);
+  // the output projection and the gate a page of rows at a time (two float32 pairs whole)
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)64 << 20) / C));
+  float* o = tmpf(std::min(P, page) * C); float* g = tmpf(std::min(P, page) * C);
+  for (size_t r0 = 0; r0 < P; r0 += page) {
+    const size_t n = std::min(page, P - r0);
+    lin(a + r0 * Hm, p("output_projection/weight"), o, n, Hm, C);
+    lin(x + r0 * C, p("gate_projection/weight"), g, n, C, C);
+    mulSigPeriodK<<<blocks(n * C), 256, 0, STREAM>>>(z + r0 * C, o, g, n, C, n, 1);
+  }
+  fr(a); fr(x); fr(g); fr(o);
 }
-// TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k]
-inline void triAttnStart(const L& p, float* z, int T, int C, const float* mask2, int H, float* zOut) {
+// z[b, a] += u[a - a0, b] for the rows a0 .. a0 + n of u
+template <class PT>
+__global__ void addTransposedK(PT* z, const float* u, int a0, int n, int T, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)n * T * C) return;
+  int c = (int)(t % C); size_t q = t / C; int b = (int)(q % T), a = a0 + (int)(q / T);
+  PT* zp = z + ((size_t)b * T + a) * C + c;
+  *zp = stf<PT>(ldf(*zp) + u[t]);
+}
+// TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k];
+// its update onto zOut (transposed: zOut[j, i] - the ending node's, run on the transposed pair)
+template <class PT>
+inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mask2, int H, PT* zOut, bool transposed) {
+  using XT = typename XOf<PT>::T;
   const size_t P = (size_t)T * T;
-  float* x = tmpf(P * C); float* bias = tmpf(P * H); float* upd = tmpf(P * C);
+  XT* x = tmp<XT>(P * C); float* bias = tmpf(P * H);
   ln(z, x, P, C, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(x, p("bias_projection/weight"), bias, P, C, H);
-  // rows i a block at a time (the projections' q, k, v, gate and output ~0.25 GB each): rows are independent
+  // rows i a block at a time (the projections' q, k, v, gate and output ~0.25 GB each): rows are independent, and each
+  // block's update goes onto zOut as it is made (x, every block's input, is already taken)
   const int rowsAt = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)64 << 20) / ((size_t)T * C)));
+  float* upd = tmpf((size_t)rowsAt * T * C);
   for (int b0 = 0; b0 < T; b0 += rowsAt) {
     const int nb = std::min(rowsAt, T - b0);
     AttnP ap = noBias();
     ap.bias = bias; ap.bP = 1; ap.bB = 0; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
     ap.mask = mask2 ? mask2 + (size_t)b0 * T : nullptr; ap.mP = nb; ap.mB = T; ap.mQ = 0; ap.mK = 1;
-    const float* xb = x + (size_t)b0 * T * C;
-    mha(p.sub("attention/projection"), xb, xb, nb, T, T, C, C, H, ap, upd + (size_t)b0 * T * C);
+    const XT* xb = x + (size_t)b0 * T * C;
+    mha(p.sub("attention/projection"), xb, xb, nb, T, T, C, C, H, ap, upd);
+    const size_t n = (size_t)nb * T * C;
+    if (transposed) addTransposedK<<<blocks(n), 256, 0, STREAM>>>(zOut, upd, b0, nb, T, C);
+    else add(zOut + (size_t)b0 * T * C, upd, n);
   }
-  add(zOut, upd, P * C);
   fr(x); fr(bias); fr(upd);
 }
-inline void pairUpdate(const L& p, float* z, int T, int C, const float* mask2, const float* mask2T, const int* groups,
+template <class PT>
+inline void pairUpdate(const L& p, PT* z, int T, int C, const float* mask2, const float* mask2T, const int* groups,
                        const float* valid) {
   const size_t P = (size_t)T * T;
   triMult(p.sub("triangle_multiplication_outgoing"), z, T, C, mask2, true);
   triMult(p.sub("triangle_multiplication_incoming"), z, T, C, mask2, false);
   const L sa = p.sub("triangle_attention_starting_node"), ea = p.sub("triangle_attention_ending_node");
   const int H = sa.dim("bias_projection/weight", 0);
-  triAttnStart(sa, z, T, C, mask2, H, z);
-  float* zt = tmpf(P * C); float* ut = tmpf(P * C);
+  triAttnStart(sa, z, T, C, mask2, H, z, false);
+  PT* zt = tmp<PT>(P * C);
   perm(zt, z, T, T, C, C, (long long)T * C, 1);
-  zero(ut, P * C * 4);
-  triAttnStart(ea, zt, T, C, mask2T, H, ut);
-  perm(zt, ut, T, T, C, C, (long long)T * C, 1);
-  add(z, zt, P * C);
-  fr(zt); fr(ut);
+  triAttnStart(ea, zt, T, C, mask2T, H, z, true);
+  fr(zt);
   moeTransition(p.sub("transition"), z, P, C, groups, valid);
 }
 // one OFormer block: the pair update, pair-biased single attention, the single transition
-inline void pairformerBlock(const L& p, float* s, float* z, int T, int Cs, int Cz, const Ctx& c, const float* mask2T) {
+template <class PT>
+inline void pairformerBlock(const L& p, float* s, PT* z, int T, int Cs, int Cz, const Ctx& c, const float* mask2T) {
+  using XT = typename XOf<PT>::T;
   pairUpdate(p.sub("pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
   const L pa = p.sub("pair_attention");
   const int H = pa.dim("bias_projection/weight", 0);
   const size_t P = (size_t)T * T;
-  float* h = tmpf((size_t)T * Cs); float* zn = tmpf(P * Cz); float* bias = tmpf(P * H); float* upd = tmpf((size_t)T * Cs);
+  float* h = tmpf((size_t)T * Cs); XT* zn = tmp<XT>(P * Cz); float* bias = tmpf(P * H); float* upd = tmpf((size_t)T * Cs);
   ln(s, h, T, Cs, pa("hidden_norm/weight"), pa("hidden_norm/bias"));
   ln(z, zn, P, Cz, pa("pair_norm/weight"), pa("pair_norm/bias"));
   lin(zn, pa("bias_projection/weight"), bias, P, Cz, H);
@@ -217,7 +269,8 @@ inline void pairformerBlock(const L& p, float* s, float* z, int T, int Cs, int C
   fr(h); fr(zn); fr(bias); fr(upd);
   moeTransition(p.sub("single_transition"), s, T, Cs, c.tokGroup, c.tokMask);
 }
-inline void pairformerStack(const std::string& prefix, float* s, float* z, int T, const Ctx& c, const float* mask2T) {
+template <class PT>
+inline void pairformerStack(const std::string& prefix, float* s, PT* z, int T, const Ctx& c, const float* mask2T) {
   const int nb = dimP(prefix + "blocks/pair_attention/hidden_norm/weight", 0);
   const int Cs = dimP(prefix + "blocks/pair_attention/hidden_norm/weight", 1);
   const int Cz = dimP(prefix + "blocks/pair_attention/pair_norm/weight", 1);
@@ -357,7 +410,29 @@ __global__ void tokenMeanK(float* out, const float* x, const int* start, const i
 }
 
 // ---------------------------------------------------------------- input embeddings and the trunk
-struct Trunk { float *emb, *sInit, *zInit, *s, *z; int Cs, Cz, Ce; };
+// the pair (z, and z_init it recycles from) bf16 on the default path, float32 on --f32 (z16 says which)
+struct Trunk {
+  float *emb, *sInit, *s; void *zInit, *z; bool z16; int Cs, Cz, Ce;
+  template <class PT> PT* Z() const { return (PT*)z; }
+  template <class PT> PT* ZInit() const { return (PT*)zInit; }
+};
+template <class TD, class TS>
+__global__ void cvtK(TD* d, const TS* s, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) d[t] = stf<TD>(ldf(s[t]));
+}
+template <class TD, class TS> inline void cvt(TD* d, const TS* s, size_t n) { if (n) cvtK<<<blocks(n), 256, 0, STREAM>>>(d, s, n); }
+// a pair to the host as float32, and back (the oracle's taps and its teacher forcing)
+inline std::vector<float> downPair(const void* z, bool z16, size_t n) {
+  if (!z16) return down((const float*)z, n);
+  float* f = tmpf(n); cvt(f, (const bf16*)z, n);
+  std::vector<float> h = down(f, n); fr(f); return h;
+}
+inline void upPair(void* z, bool z16, const float* host, size_t n) {
+  if (!z16) { CK(cudaMemcpy(z, host, n * 4, cudaMemcpyHostToDevice)); return; }
+  float* f = tmpf(n); CK(cudaMemcpyAsync(f, host, n * 4, cudaMemcpyHostToDevice, STREAM)); cvt((bf16*)z, f, n); fr(f);
+  CK(cudaStreamSynchronize(STREAM));
+}
 
 inline float* inputEmbeddings(const Ctx& c) {
   const L p{"input_embeddings/"};
@@ -391,16 +466,21 @@ inline void trunkInit(const Ctx& c, Trunk& t) {
   t.Cs = dimP("single_init_projection/weight", 0);
   t.Cz = dimP("pair_left_projection/weight", 0);
   const size_t P = (size_t)c.T * c.T;
-  t.sInit = odalloc((size_t)c.T * t.Cs); t.zInit = odalloc(P * t.Cz);
+  t.z16 = !EXACT;
+  t.sInit = odalloc((size_t)c.T * t.Cs);
+  float* zi = t.z16 ? tmpf(P * t.Cz) : odalloc(P * t.Cz);
   lin(t.emb, P_("single_init_projection/weight"), t.sInit, c.T, t.Ce, t.Cs);
   float* l = tmpf((size_t)c.T * t.Cz); float* r = tmpf((size_t)c.T * t.Cz);
   lin(t.sInit, P_("pair_left_projection/weight"), l, c.T, t.Cs, t.Cz);
   lin(t.sInit, P_("pair_right_projection/weight"), r, c.T, t.Cs, t.Cz);
-  relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(t.zInit, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, 0);
-  zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(t.zInit, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz);
+  relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, 0);
+  zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz);
   fr(l); fr(r);
-  t.s = odalloc((size_t)c.T * t.Cs); t.z = odalloc(P * t.Cz);
-  zero(t.s, (size_t)c.T * t.Cs * 4); zero(t.z, P * t.Cz * 4);
+  const size_t pb = t.z16 ? 2 : 4;
+  if (t.z16) { t.zInit = odallocT<bf16>(P * t.Cz); cvt((bf16*)t.zInit, zi, P * t.Cz); fr(zi); }
+  else t.zInit = zi;
+  t.s = odalloc((size_t)c.T * t.Cs); t.z = t.z16 ? (void*)odallocT<bf16>(P * t.Cz) : (void*)odalloc(P * t.Cz);
+  zero(t.s, (size_t)c.T * t.Cs * 4); zero(t.z, P * t.Cz * pb);
 }
 
 // ---------------------------------------------------------------- template embedder
@@ -420,11 +500,13 @@ __global__ void templInitK(float* tp, const float* proj, const float* wtp, const
   v *= g;      // (the geometry times same-chain & mask, before the projection: linear, so after is the same sum)
   tp[t] = proj[t] + v + w[40 + rt[i]] + w[112 + rt[j]];
 }
-inline void templateEmbedder(const Ctx& c, float* z, int Cz, const float* mask2T) {
+template <class PT>
+inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
+  using XT = typename XOf<PT>::T;
   const L p{"template_embedder/"};
   const int Ct = p.dim("pair_projection/weight", 0);
   const size_t P = (size_t)c.T * c.T;
-  float* zn = tmpf(P * Cz); float* proj = tmpf(P * Ct); float* tp = tmpf(P * Ct); float* upd = tmpf(P * Ct); float* hn = tmpf(P * Ct);
+  XT* zn = tmp<XT>(P * Cz); float* proj = tmpf(P * Ct); float* tp = tmpf(P * Ct); float* upd = tmpf(P * Ct); float* hn = tmpf(P * Ct);
   ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
   lin(zn, p("pair_projection/weight"), proj, P, Cz, Ct);
   zero(upd, P * Ct * 4);
@@ -441,7 +523,7 @@ inline void templateEmbedder(const Ctx& c, float* z, int Cz, const float* mask2T
   // relu(update / slots) -> output projection, onto z
   addK<<<blocks(P * Ct), 256, 0, STREAM>>>(upd, upd, P * Ct, 1.f / (float)c.NT - 1.f);   // upd /= slots
   relu(upd, upd, P * Ct);
-  lin(upd, p("output_projection/weight"), z, P, Ct, Cz, nullptr, 1.f);
+  linInto(upd, p("output_projection/weight"), z, P, Ct, Cz);
   fr(zn); fr(proj); fr(tp); fr(upd); fr(hn);
 }
 

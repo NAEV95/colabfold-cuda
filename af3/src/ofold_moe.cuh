@@ -75,17 +75,19 @@ __global__ void assignK(const int* sel, const int* offset, int* cursor, int* slo
 }
 // Y[slot, n] = sum_c A[row(slot), c] W_e[n, c]   (DUAL: silu(A W1_e^T) * (A W2_e^T))
 // row(slot) = gather[slot] (or slot); a padding slot (gather -1) reads zeros. One TM x 64 tile a block.
-template <bool DUAL>
+__device__ __forceinline__ float wf(float v) { return v; }
+__device__ __forceinline__ float wf(half v) { return __half2float(v); }
+template <bool DUAL, class TW>
 __global__ void __launch_bounds__(256) groupedK(const float* __restrict__ A, int lda, const int* __restrict__ gather,
-                                                const float* __restrict__ W1, const float* __restrict__ W2, long long wStride,
+                                                const TW* __restrict__ W1, const TW* __restrict__ W2, long long wStride,
                                                 int N, int C, const int* __restrict__ tileExpert,
                                                 const int* __restrict__ nTiles, float* __restrict__ Y) {
   const int tile = blockIdx.x;
   if (tile >= *nTiles) return;
   const int e = tileExpert[tile];
   const int n0 = blockIdx.y * 64;
-  const float* w1 = W1 + (long long)e * wStride;
-  const float* w2 = DUAL ? W2 + (long long)e * wStride : nullptr;
+  const TW* w1 = W1 + (long long)e * wStride;
+  const TW* w2 = DUAL ? W2 + (long long)e * wStride : nullptr;
   __shared__ float As[16][TM + 1];
   __shared__ float B1[16][64 + 1];
   __shared__ float B2[DUAL ? 16 : 1][64 + 1];
@@ -103,8 +105,8 @@ __global__ void __launch_bounds__(256) groupedK(const float* __restrict__ A, int
     for (int q = tid; q < 64 * 16; q += 256) {
       int n = q / 16, kk = q % 16;
       bool in = n0 + n < N;
-      B1[kk][n] = in ? w1[(size_t)(n0 + n) * C + k0 + kk] : 0.f;
-      if (DUAL) B2[kk][n] = in ? w2[(size_t)(n0 + n) * C + k0 + kk] : 0.f;
+      B1[kk][n] = in ? wf(w1[(size_t)(n0 + n) * C + k0 + kk]) : 0.f;
+      if (DUAL) B2[kk][n] = in ? wf(w2[(size_t)(n0 + n) * C + k0 + kk]) : 0.f;
     }
     __syncthreads();
 #pragma unroll
@@ -133,38 +135,38 @@ __global__ void __launch_bounds__(256) groupedK(const float* __restrict__ A, int
       Y[s * N + n] = v;
     }
 }
-// groupedK on the tensor cores in TF32 (sm_80 and later; the precision every other GEMM of a default fold takes - --f32
-// and older cards take groupedK): one TC_M x 64 tile a block (segments padded to TC_M), eight warps of 32 x 32, K in
-// steps of 32 read as float4 and the next step's loads issued before this step's products. DUAL's SwiGLU is applied
+// groupedK on the tensor cores, the default path: the experts' f16 weights, A converted to f16 as it is staged,
+// float32 accumulation (sm_70 and later). One TC_M x 64 tile a block (segments padded to TC_M), eight warps of
+// 32 x 32, K in steps of 32 with the next step's loads issued before this step's products. DUAL's SwiGLU is applied
 // in the accumulators (the two fragments share a layout). Needs C % 32 == 0 and N % 16 == 0
 constexpr int TC_M = 128;
 template <bool DUAL>
-__global__ void __launch_bounds__(256) groupedTcK(const float* __restrict__ A, int lda, const int* __restrict__ gather,
-                                                  const float* __restrict__ W1, const float* __restrict__ W2, long long wStride,
-                                                  int N, int C, const int* __restrict__ tileExpert,
-                                                  const int* __restrict__ nTiles, float* __restrict__ Y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(256) groupedHK(const float* __restrict__ A, int lda, const int* __restrict__ gather,
+                                                 const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
+                                                 int N, int C, const int* __restrict__ tileExpert,
+                                                 const int* __restrict__ nTiles, float* __restrict__ Y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   using namespace nvcuda;
   const int tile = blockIdx.x;
   if (tile >= *nTiles) return;
   const int e = tileExpert[tile];
   const int n0 = blockIdx.y * 64;
-  const float* w1 = W1 + (long long)e * wStride;
-  const float* w2 = DUAL ? W2 + (long long)e * wStride : nullptr;
-  constexpr int BK = 32, LK = BK + 4;
-  __shared__ __align__(32) float As[TC_M * LK];
-  __shared__ __align__(32) float B1[64 * LK];
-  __shared__ __align__(32) float B2[DUAL ? 64 * LK : 8];
+  const half* w1 = W1 + (long long)e * wStride;
+  const half* w2 = DUAL ? W2 + (long long)e * wStride : nullptr;
+  constexpr int BK = 32, LK = BK + 8;
+  __shared__ __align__(32) half As[TC_M * LK];
+  __shared__ __align__(32) half B1[64 * LK];
+  __shared__ __align__(32) half B2[DUAL ? 64 * LK : 16];
   __shared__ int rows[TC_M];
   const int tid = threadIdx.x, warp = tid >> 5;
   if (tid < TC_M) { int s = tile * TC_M + tid; rows[tid] = gather ? gather[s] : s; }
   __syncthreads();
   const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
-  wmma::fragment<wmma::accumulator, 16, 16, 8, float> c1[2][2], c2[2][2];
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> c1[2][2], c2[2][2];
   for (int i = 0; i < 2; ++i) for (int f = 0; f < 2; ++f) { wmma::fill_fragment(c1[i][f], 0.f); if (DUAL) wmma::fill_fragment(c2[i][f], 0.f); }
-  // per thread: 4 float4 of A (rows tid/8 + 32 q, columns (tid%8)*4), 2 of each B (rows tid/8 + 32 q)
+  // per thread: 4 float4 of A (rows tid/8 + 32 q, columns (tid%8)*4), 2 of 4 halves of each B (rows tid/8 + 32 q)
   const int lr = tid >> 3, lc = (tid & 7) * 4;
-  float4 ra[4], rb1[2], rb2[2];
+  float4 ra[4]; uint2 rb1[2], rb2[2];
   auto load = [&](int k0) {
     for (int q = 0; q < 4; ++q) {
       const int row = rows[lr + 32 * q];
@@ -172,28 +174,31 @@ __global__ void __launch_bounds__(256) groupedTcK(const float* __restrict__ A, i
     }
     for (int q = 0; q < 2; ++q) {
       const int n = n0 + lr + 32 * q;
-      rb1[q] = n < N ? *reinterpret_cast<const float4*>(w1 + (size_t)n * C + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
-      if (DUAL) rb2[q] = n < N ? *reinterpret_cast<const float4*>(w2 + (size_t)n * C + k0 + lc) : make_float4(0.f, 0.f, 0.f, 0.f);
+      rb1[q] = n < N ? *reinterpret_cast<const uint2*>(w1 + (size_t)n * C + k0 + lc) : make_uint2(0u, 0u);
+      if (DUAL) rb2[q] = n < N ? *reinterpret_cast<const uint2*>(w2 + (size_t)n * C + k0 + lc) : make_uint2(0u, 0u);
     }
   };
-  auto tf = [](float4 v) { return make_float4(wmma::__float_to_tf32(v.x), wmma::__float_to_tf32(v.y), wmma::__float_to_tf32(v.z), wmma::__float_to_tf32(v.w)); };
+  auto h4 = [](float4 v) {
+    half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&a); u.y = *reinterpret_cast<uint32_t*>(&b); return u;
+  };
   load(0);
   for (int k0 = 0; k0 < C; k0 += BK) {
     __syncthreads();
-    for (int q = 0; q < 4; ++q) *reinterpret_cast<float4*>(As + (lr + 32 * q) * LK + lc) = tf(ra[q]);
+    for (int q = 0; q < 4; ++q) *reinterpret_cast<uint2*>(As + (lr + 32 * q) * LK + lc) = h4(ra[q]);
     for (int q = 0; q < 2; ++q) {
-      *reinterpret_cast<float4*>(B1 + (lr + 32 * q) * LK + lc) = tf(rb1[q]);
-      if (DUAL) *reinterpret_cast<float4*>(B2 + (lr + 32 * q) * LK + lc) = tf(rb2[q]);
+      *reinterpret_cast<uint2*>(B1 + (lr + 32 * q) * LK + lc) = rb1[q];
+      if (DUAL) *reinterpret_cast<uint2*>(B2 + (lr + 32 * q) * LK + lc) = rb2[q];
     }
     __syncthreads();
     if (k0 + BK < C) load(k0 + BK);
 #pragma unroll
-    for (int kk = 0; kk < BK; kk += 8) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> a[2];
+    for (int kk = 0; kk < BK; kk += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a[2];
       for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], As + (wm + 16 * i) * LK + kk, LK);
 #pragma unroll
       for (int f = 0; f < 2; ++f) {
-        wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> b;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
         wmma::load_matrix_sync(b, B1 + (wn + 16 * f) * LK + kk, LK);
         for (int i = 0; i < 2; ++i) wmma::mma_sync(c1[i][f], a[i], b, c1[i][f]);
         if (DUAL) {
@@ -207,8 +212,9 @@ __global__ void __launch_bounds__(256) groupedTcK(const float* __restrict__ A, i
     for (int f = 0; f < 2; ++f) {
       const int n = n0 + wn + 16 * f;
       if (n >= N) continue;
-      if (DUAL)
+      if (DUAL) {
         for (int t = 0; t < c1[i][f].num_elements; ++t) { const float v = c1[i][f].x[t]; c1[i][f].x[t] = v / (1.f + expf(-v)) * c2[i][f].x[t]; }
+      }
       wmma::store_matrix_sync(Y + ((size_t)tile * TC_M + wm + 16 * i) * N + n, c1[i][f], N, wmma::mem_row_major);
     }
 #else
@@ -218,7 +224,7 @@ __global__ void __launch_bounds__(256) groupedTcK(const float* __restrict__ A, i
 inline bool moeTensorCores(int C, int Hd) {
   static int cc = -1;
   if (cc < 0) { int dev = 0; CK(cudaGetDevice(&dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); cc = pr.major * 10 + pr.minor; }
-  return !EXACT && cc >= 80 && C % 32 == 0 && Hd % 32 == 0 && C % 16 == 0 && Hd % 16 == 0;
+  return cc >= 70 && C % 32 == 0 && Hd % 32 == 0;
 }
 // out[p, :] = (out[p, :] + sum_k w[p,k] Y[slot(p,k), :]) * valid[p]   (out holds the shared expert)
 __global__ void combineK(float* out, const float* Y, const int* posSlot, const float* wsel, const float* valid, size_t P, int C) {
@@ -240,7 +246,9 @@ __global__ void combineK(float* out, const float* Y, const int* posSlot, const f
 inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, const int* groups, const float* valid) {
   if (!P) return;
   const int Hd = ff.dim("gate_weight", 1);
-  const bool tc = moeTensorCores(C, Hd);
+  const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
+  const bool half16 = !EXACT && w1.h;         // the default path: the experts' f16 weights
+  const bool tc = half16 && moeTensorCores(C, Hd);
   const int tm = tc ? TC_M : TM;
   // pages: the routed slots' hidden and output rows bounded to ~0.75 GB
   const size_t perPos = (size_t)TOPK * (Hd + C) + NE + 4 * TOPK;
@@ -257,7 +265,7 @@ inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, 
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
     const float* xp = x + p0 * C; float* op = out + p0 * C;
-    gemm(xp, ff("router/weight"), logits, np, C, NE);
+    gemmF32(xp, ff("router/weight"), logits, np, C, NE);
     zero(counts, NE * 4);
     routeK<<<blocks(np, 128), 128, 0, STREAM>>>(logits, groups + p0, valid ? valid + p0 : nullptr, ff("routing_bias"),
                                            ff("global_routing_bias"), sel, wsel, counts, np);
@@ -266,15 +274,20 @@ inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, 
     assignK<<<blocks(np * TOPK), 256, 0, STREAM>>>(sel, offset, cursor, slotPos, posSlot, np);
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * tm) / tm);
     if (tc) {
-      groupedTcK<true><<<dim3(tiles, (Hd + 63) / 64), 256, 0, STREAM>>>(xp, C, slotPos, ff("gate_weight"), ff("value_weight"),
-                                                                        (long long)Hd * C, Hd, C, tileExpert, nTiles, Hb);
-      groupedTcK<false><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(Hb, Hd, nullptr, ff("output_weight"), nullptr,
-                                                                        (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
+      groupedHK<true><<<dim3(tiles, (Hd + 63) / 64), 256, 0, STREAM>>>(xp, C, slotPos, w1.h, w2.h, (long long)Hd * C, Hd, C,
+                                                                       tileExpert, nTiles, Hb);
+      groupedHK<false><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(Hb, Hd, nullptr, w3.h, nullptr, (long long)C * Hd, C, Hd,
+                                                                       tileExpert, nTiles, Yb);
+    } else if (half16) {
+      groupedK<true, half><<<dim3(tiles, (Hd + 63) / 64), 256, 0, STREAM>>>(xp, C, slotPos, w1.h, w2.h, (long long)Hd * C, Hd,
+                                                                            C, tileExpert, nTiles, Hb);
+      groupedK<false, half><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(Hb, Hd, nullptr, w3.h, nullptr, (long long)C * Hd,
+                                                                            C, Hd, tileExpert, nTiles, Yb);
     } else {
-      groupedK<true><<<dim3(tiles, (Hd + 63) / 64), 256, 0, STREAM>>>(xp, C, slotPos, ff("gate_weight"), ff("value_weight"),
-                                                                      (long long)Hd * C, Hd, C, tileExpert, nTiles, Hb);
-      groupedK<false><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(Hb, Hd, nullptr, ff("output_weight"), nullptr,
-                                                                      (long long)C * Hd, C, Hd, tileExpert, nTiles, Yb);
+      groupedK<true, float><<<dim3(tiles, (Hd + 63) / 64), 256, 0, STREAM>>>(xp, C, slotPos, w1, w2, (long long)Hd * C, Hd, C,
+                                                                             tileExpert, nTiles, Hb);
+      groupedK<false, float><<<dim3(tiles, (C + 63) / 64), 256, 0, STREAM>>>(Hb, Hd, nullptr, w3, nullptr, (long long)C * Hd, C,
+                                                                             Hd, tileExpert, nTiles, Yb);
     }
     // the shared expert into out
     gemm(xp, se("gate_projection/weight"), sg, np, C, Hd);

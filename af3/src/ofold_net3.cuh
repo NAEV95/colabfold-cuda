@@ -6,32 +6,42 @@
 namespace ofo {
 
 // one recycle: pair recycle, template, MSA stack, single recycle, Pairformer
-inline void trunkPass(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
-                      int cycle) {
+template <class PT>
+inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
+                       int cycle) {
+  using XT = typename XOf<PT>::T;
   const size_t P = (size_t)c.T * c.T;
-  float* zn = tmpf(P * t.Cz);
-  ln(t.z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias"));
-  copyD(t.z, t.zInit, P * t.Cz);
-  lin(zn, P_("pair_recycle_projection/weight"), t.z, P, t.Cz, t.Cz, nullptr, 1.f);
+  PT* z = t.Z<PT>();
+  XT* zn = tmp<XT>(P * t.Cz);
+  ln(z, zn, P, t.Cz, P_("pair_recycle_norm/weight"), P_("pair_recycle_norm/bias"));
+  copyT(z, t.ZInit<PT>(), P * t.Cz);
+  linInto(zn, P_("pair_recycle_projection/weight"), z, P, t.Cz, t.Cz);
   fr(zn);
-  if (c.NT) templateEmbedder(c, t.z, t.Cz, mask2T);
-  msaTrunk(c, mp, t.z, t.emb, t.Ce, t.Cz, mask2T);
-  if (taps) (*taps)["msa_pair_" + std::to_string(cycle)] = down(t.z, P * t.Cz);
+  if (c.NT) templateEmbedder(c, z, t.Cz, mask2T);
+  msaTrunk(c, mp, z, t.emb, t.Ce, t.Cz, mask2T);
+  if (taps) (*taps)["msa_pair_" + std::to_string(cycle)] = downPair(z, t.z16, P * t.Cz);
   float* sn = tmpf((size_t)c.T * t.Cs);
   ln(t.s, sn, c.T, t.Cs, P_("single_recycle_norm/weight"), P_("single_recycle_norm/bias"));
   copyD(t.s, t.sInit, (size_t)c.T * t.Cs);
   lin(sn, P_("single_recycle_projection/weight"), t.s, c.T, t.Cs, t.Cs, nullptr, 1.f);
   fr(sn);
-  pairformerStack("pairformer_stack/", t.s, t.z, c.T, c, mask2T);
+  pairformerStack("pairformer_stack/", t.s, z, c.T, c, mask2T);
   if (taps) {
     (*taps)["single_" + std::to_string(cycle)] = down(t.s, (size_t)c.T * t.Cs);
-    (*taps)["pair_" + std::to_string(cycle)] = down(t.z, P * t.Cz);
+    (*taps)["pair_" + std::to_string(cycle)] = downPair(z, t.z16, P * t.Cz);
   }
+}
+inline void trunkPass(const Ctx& c, Trunk& t, const MsaPass& mp, const float* mask2T, std::map<std::string, std::vector<float>>* taps,
+                      int cycle) {
+  if (t.z16) trunkPassT<bf16>(c, t, mp, mask2T, taps, cycle);
+  else trunkPassT<float>(c, t, mp, mask2T, taps, cycle);
 }
 
 // ---------------------------------------------------------------- the denoiser's context (noise-independent)
 struct DenoiseCtx {
-  float *single, *pair, *atomCond, *encBias, *decBias, *tokBias;   // tokBias [24][T*T*16]
+  float *single, *atomCond, *encBias, *decBias, *tokBias;   // tokBias [24][T*T*16] (float32 on --f32,
+  half* tokBiasH = nullptr;                                 //  f16 on the default path: 1.5x the pair's bytes in float32)
+  void* pair; bool z16;                                     // (the conditioned pair: bf16 on the default path)
   int Cs, Cz, Ca, Ct, Hatom, Htok, nTok;
   int NS = 0; int *groupsNS = nullptr, *tokGroupsNS = nullptr, *kGatherNS = nullptr; float *validNS = nullptr, *tokValidNS = nullptr;
 };
@@ -76,38 +86,61 @@ inline void concatCols(float* dst, const float* a, int ca, const float* b, int c
   CK(cudaMemcpy2DAsync(dst, (ca + cb) * 4, a, ca * 4, ca * 4, rows, cudaMemcpyDeviceToDevice, STREAM));
   CK(cudaMemcpy2DAsync(dst + ca, (ca + cb) * 4, b, cb * 4, cb * 4, rows, cudaMemcpyDeviceToDevice, STREAM));
 }
+// dst[r] = [a[r], b[r]] in dst's type
+template <class TD, class TA>
+__global__ void concatColsK(TD* dst, const TA* a, int ca, const float* b, int cb, size_t rows) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int w = ca + cb;
+  if (t >= rows * (size_t)w) return;
+  size_t r = t / w; int k = (int)(t % w);
+  dst[t] = stf<TD>(k < ca ? ldf(a[r * ca + k]) : b[r * cb + k - ca]);
+}
 // the token encoder's per-block pair biases from the conditioned pair (noise-independent)
-inline void tokenBiases(const Ctx& c, DenoiseCtx& d) {
+template <class PT>
+inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
+  using XT = typename XOf<PT>::T;
   const L te{"coordinate_denoiser/token_refiner/token_encoder/"};
   const size_t P = (size_t)c.T * c.T;
   d.nTok = te.dim("pair_norms/weight", 0); d.Htok = te.dim("bias_projections/weight", 1);
-  if (!d.tokBias) d.tokBias = odalloc((size_t)d.nTok * P * d.Htok);
-  float* zn = tmpf(P * d.Cz);
+  const bool narrow = !std::is_same_v<PT, float>;
+  if (narrow && !d.tokBiasH) d.tokBiasH = odallocT<half>((size_t)d.nTok * P * d.Htok);
+  if (!narrow && !d.tokBias) d.tokBias = odalloc((size_t)d.nTok * P * d.Htok);
+  XT* zn = tmp<XT>(P * d.Cz);
+  float* bf = narrow ? tmpf(P * d.Htok) : nullptr;
   for (int b = 0; b < d.nTok; ++b) {
-    ln(d.pair, zn, P, d.Cz, te("pair_norms/weight") + (size_t)b * d.Cz);
-    gemm(zn, te("bias_projections/weight") + (size_t)b * d.Htok * d.Cz, d.tokBias + (size_t)b * P * d.Htok, P, d.Cz, d.Htok);
+    ln((const PT*)d.pair, zn, P, d.Cz, te("pair_norms/weight") + (size_t)b * d.Cz);
+    gemm(zn, te("bias_projections/weight") + (size_t)b * d.Htok * d.Cz, narrow ? bf : d.tokBias + (size_t)b * P * d.Htok, P,
+         d.Cz, d.Htok);
+    if (narrow) cvt(d.tokBiasH + (size_t)b * P * d.Htok, bf, P * d.Htok);
   }
-  fr(zn);
+  fr(zn); fr(bf);
 }
-inline DenoiseCtx denoiseContext(const Ctx& c, const Trunk& t) {
+inline void tokenBiases(const Ctx& c, DenoiseCtx& d) { if (d.z16) tokenBiasesT<bf16>(c, d); else tokenBiasesT<float>(c, d); }
+template <class PT>
+inline DenoiseCtx denoiseContextT(const Ctx& c, const Trunk& t) {
+  using XT = typename XOf<PT>::T;
   DenoiseCtx d{};
+  d.z16 = t.z16;
   const L p{"coordinate_denoiser/"}, cd = p.sub("conditioner");
   const size_t P = (size_t)c.T * c.T;
   d.Cz = cd.dim("pair_projection/weight", 0);
   // the pair: LN_w([z, rel]) projected, then two MoE transitions
   {
     const int Cr = cd.dim("relative_position_embedder/output_projection/weight", 0);
-    float* cat = tmpf(P * (t.Cz + Cr)); float* rel = tmpf(P * Cr);
+    XT* cat = tmp<XT>(P * (t.Cz + Cr)); float* rel = tmpf(P * Cr);
     relEmbK<<<blocks(P * Cr), 256, 0, STREAM>>>(rel, cd("relative_position_embedder/output_projection/weight"), c.buckets, P, Cr, 0);
-    concatCols(cat, t.z, t.Cz, rel, Cr, P);
+    if constexpr (std::is_same_v<PT, float>) concatCols(cat, t.Z<float>(), t.Cz, rel, Cr, P);
+    else concatColsK<<<blocks(P * (t.Cz + Cr)), 256, 0, STREAM>>>(cat, t.Z<PT>(), t.Cz, rel, Cr, P);
     fr(rel);
     ln(cat, cat, P, t.Cz + Cr, cd("pair_input_norm/weight"));
-    d.pair = odalloc(P * d.Cz);
-    lin(cat, cd("pair_projection/weight"), d.pair, P, t.Cz + Cr, d.Cz);
+    PT* dp = odallocT<PT>(P * d.Cz);
+    d.pair = dp;
+    if constexpr (std::is_same_v<PT, float>) lin(cat, cd("pair_projection/weight"), dp, P, t.Cz + Cr, d.Cz);
+    else { zero(dp, P * d.Cz * sizeof(PT)); linInto(cat, cd("pair_projection/weight"), dp, P, t.Cz + Cr, d.Cz); }
     fr(cat);
     const int nt = dimP("coordinate_denoiser/conditioner/pair_transitions/input_norm/weight", 0);
     for (int i = 0; i < nt; ++i)
-      moeTransition(L{"coordinate_denoiser/conditioner/pair_transitions/", i}, d.pair, P, d.Cz, c.pairGroup, c.pairMask);
+      moeTransition(L{"coordinate_denoiser/conditioner/pair_transitions/", i}, dp, P, d.Cz, c.pairGroup, c.pairMask);
   }
   // the single: NormalizedFeatureProjection([s, emb])
   {
@@ -136,8 +169,8 @@ inline DenoiseCtx denoiseContext(const Ctx& c, const Trunk& t) {
   // the windowed atom pair, with the trunk-conditioned pair at each slot's tokens
   {
     const int Cl = tc.dim("pair_projection/weight", 0);
-    float* zn = tmpf(P * d.Cz); float* zl = tmpf(P * Cl);
-    ln(d.pair, zn, P, d.Cz, tc("pair_norm/weight"));
+    XT* zn = tmp<XT>(P * d.Cz); float* zl = tmpf(P * Cl);
+    ln((const PT*)d.pair, zn, P, d.Cz, tc("pair_norm/weight"));
     lin(zn, tc("pair_projection/weight"), zl, P, d.Cz, Cl);
     fr(zn);
     float* ap = atomPairEncoder(p.sub("atom_pair_encoder"), c, d.atomCond, d.Ca, zl);
@@ -153,6 +186,9 @@ inline DenoiseCtx denoiseContext(const Ctx& c, const Trunk& t) {
   tokenBiases(c, d);
   d.Ct = p.dim("atom_encoder/token_projection/weight", 0);
   return d;
+}
+inline DenoiseCtx denoiseContext(const Ctx& c, const Trunk& t) {
+  return t.z16 ? denoiseContextT<bf16>(c, t) : denoiseContextT<float>(c, t);
 }
 
 // the sample-batched routing tables (NS samples): window groups / validity, token groups / validity, key gathers
@@ -215,7 +251,9 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
     const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
     adaLN(bp.sub("conditioned_norm"), h, R, d.Ct, ds, c.T, d.Cs, nrm);
     AttnP ap = noBias();
-    ap.bias = d.tokBias + (size_t)b * P * d.Htok; ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
+    if (d.tokBiasH) ap.biasH = d.tokBiasH + (size_t)b * P * d.Htok;
+    else ap.bias = d.tokBias + (size_t)b * P * d.Htok;
+    ap.bP = 1; ap.bH = 1; ap.bQ = (long long)c.T * d.Htok; ap.bK = d.Htok;
     mha(bp.sub("attention/projection"), nrm, nrm, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, ap, upd);
     lin(ds, bp("output_gate_projection/weight"), g, c.T, d.Cs, d.Ct, bp("output_gate_projection/bias"));
     mulSigPeriodK<<<blocks(R * d.Ct), 256, 0, STREAM>>>(h, upd, g, R, d.Ct, c.T, 1);
@@ -301,7 +339,8 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 
 // ---------------------------------------------------------------- confidence and distogram
 // z += left(emb)[i] + right(emb)[j] + onehot(bins(d)) W + d w_d, d the representative atoms' distance
-__global__ void confPairK(float* z, const float* l, const float* r, const float* coords, const int* rep, const float* Wb,
+template <class PT>
+__global__ void confPairK(PT* z, const float* l, const float* r, const float* coords, const int* rep, const float* Wb,
                           const float* Wd, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
@@ -314,7 +353,15 @@ __global__ void confPairK(float* z, const float* l, const float* r, const float*
     float lo = 3.25f + 1.25f * k, hi = k < 38 ? 3.25f + 1.25f * (k + 1) : INFINITY;
     if (d > lo && d <= hi) { v += Wb[c * 39 + k]; break; }
   }
-  z[t] += v;
+  z[t] = stf<PT>(ldf(z[t]) + v);
+}
+// zn[i, j] = z[j, i] + z[i, j]
+template <class TD, class PT>
+__global__ void symAddK(TD* zn, const PT* z, int T, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)T * T * C) return;
+  size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
+  zn[t] = stf<TD>(ldf(z[((size_t)j * T + i) * C + c]) + 1.f * ldf(z[t]));
 }
 __global__ void clipK(float* y, const float* x, size_t n, float lim) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -331,13 +378,15 @@ __global__ void atomProjK(float* out, const float* sn, const int* atomTok, const
   out[t] = acc;
 }
 struct Confidence { std::vector<float> plddt, pae, pde, resolved; };   // logits: [A,50], [T,T,64], [T,T,64], [A,2]
-inline Confidence confidence(const Ctx& c, const Trunk& t, const float* coords /* [AP,3] device */, const float* mask2T) {
+template <class PT>
+inline Confidence confidenceT(const Ctx& c, const Trunk& t, const float* coords /* [AP,3] device */, const float* mask2T) {
+  using XT = typename XOf<PT>::T;
   const L h{"confidence_head/"};
   const size_t P = (size_t)c.T * c.T;
-  float* s = tmpf((size_t)c.T * t.Cs); float* z = tmpf(P * t.Cz);
+  float* s = tmpf((size_t)c.T * t.Cs); PT* z = tmp<PT>(P * t.Cz);
   clipK<<<blocks((size_t)c.T * t.Cs), 256, 0, STREAM>>>(s, t.s, (size_t)c.T * t.Cs, 512.f);
   ln(s, s, c.T, t.Cs, h("single_norm/weight"), h("single_norm/bias"));
-  copyD(z, t.z, P * t.Cz);
+  copyT(z, t.Z<PT>(), P * t.Cz);
   {
     float* l = tmpf((size_t)c.T * t.Cz); float* r = tmpf((size_t)c.T * t.Cz);
     lin(t.emb, h("pair_embedder/pair_left_projection/weight"), l, c.T, t.Ce, t.Cz);
@@ -357,23 +406,26 @@ inline Confidence confidence(const Ctx& c, const Trunk& t, const float* coords /
   atomProjK<<<blocks((size_t)c.A * Br), 256, 0, STREAM>>>(pa, sn, c.atomTok, c.atomSlot, h("atom_projector/resolved_weight"), c.A, t.Cs, Br);
   out.resolved = down(pa, (size_t)c.A * Br);
   const int Bpae = dimP("confidence_head/pair_projector/pae_projection/weight", 0);
-  float* zn = tmpf(P * t.Cz); float* lg = tmpf(P * Bpae);
+  XT* zn = tmp<XT>(P * t.Cz); float* lg = tmpf(P * Bpae);
   ln(z, zn, P, t.Cz, h("pair_projector/pae_norm/weight"), h("pair_projector/pae_norm/bias"));
   lin(zn, h("pair_projector/pae_projection/weight"), lg, P, t.Cz, Bpae);
   out.pae = down(lg, P * Bpae);
-  perm(zn, z, c.T, c.T, t.Cz, t.Cz, (long long)c.T * t.Cz, 1);
-  add(zn, z, P * t.Cz);
+  symAddK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zn, z, c.T, t.Cz);
   ln(zn, zn, P, t.Cz, h("pair_projector/pde_norm/weight"), h("pair_projector/pde_norm/bias"));
   lin(zn, h("pair_projector/pde_projection/weight"), lg, P, t.Cz, Bpae);
   out.pde = down(lg, P * Bpae);
   fr(s); fr(z); fr(sn); fr(pa); fr(zn); fr(lg);
   return out;
 }
+inline Confidence confidence(const Ctx& c, const Trunk& t, const float* coords, const float* mask2T) {
+  return t.z16 ? confidenceT<bf16>(c, t, coords, mask2T) : confidenceT<float>(c, t, coords, mask2T);
+}
 inline std::vector<float> distogram(const Ctx& c, const Trunk& t) {
   const size_t P = (size_t)c.T * c.T;
   const int B = dimP("distogram_head/projection/weight", 0);
   float* lg = tmpf(P * B); float* lt = tmpf(P * B);
-  lin(t.z, P_("distogram_head/projection/weight"), lg, P, t.Cz, B, P_("distogram_head/projection/bias"));
+  if (t.z16) lin(t.Z<bf16>(), P_("distogram_head/projection/weight"), lg, P, t.Cz, B, P_("distogram_head/projection/bias"));
+  else lin(t.Z<float>(), P_("distogram_head/projection/weight"), lg, P, t.Cz, B, P_("distogram_head/projection/bias"));
   perm(lt, lg, c.T, c.T, B, B, (long long)c.T * B, 1);
   add(lt, lg, P * B);
   std::vector<float> out = down(lt, P * B);
