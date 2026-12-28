@@ -194,7 +194,7 @@ inline DenoiseCtx denoiseContext(const Ctx& c, const Trunk& t) {
 // the sample-batched routing tables (NS samples): window groups / validity, token groups / validity, key gathers
 inline void denoiseBatch(const Ctx& c, DenoiseCtx& d, int NS) {
   if (d.NS == NS) return;
-  if (d.NS) { CK(lfFree(d.groupsNS)); CK(lfFree(d.validNS)); CK(lfFree(d.tokGroupsNS)); CK(lfFree(d.tokValidNS)); CK(lfFree(d.kGatherNS)); }
+  if (d.NS) { freeOwned(d.groupsNS); freeOwned(d.validNS); freeOwned(d.tokGroupsNS); freeOwned(d.tokValidNS); freeOwned(d.kGatherNS); }
   d.NS = NS;
   auto hostI = [](const int* dv, size_t n) { std::vector<int> h(n); CK(cudaMemcpy(h.data(), dv, n * 4, cudaMemcpyDeviceToHost)); return h; };
   auto hostF = [](const float* dv, size_t n) { std::vector<float> h(n); CK(cudaMemcpy(h.data(), dv, n * 4, cudaMemcpyDeviceToHost)); return h; };

@@ -530,7 +530,7 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
   const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
   const double perToken = fam * MSA_FIT_BYTES * msaRows;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes();
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
   // (the longest n with perPair n^2 + perToken n within what is free)
@@ -2670,7 +2670,8 @@ __global__ void distogramChangeK(const float* logits, float* prev, double* acc, 
   float sq = 0.f;
   if (ij < pairs) {
     const float* l = logits + ij * bins;
-    const float fb = 2.3125f, lb = 21.6875f;
+    const bool dde = bins == 96;   // OpenDDE (v1 and v2): 96 bins over [2.25, 25.75] A
+    const float fb = dde ? 2.25f : 2.3125f, lb = dde ? 25.75f : 21.6875f;
     float mx = -INFINITY;
     for (int b = 0; b < bins; ++b) mx = fmaxf(mx, l[b]);
     float total = 0.f, weighted = 0.f;

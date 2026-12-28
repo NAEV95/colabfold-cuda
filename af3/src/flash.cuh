@@ -1339,10 +1339,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     // (skipping the rescale when no row of the warp moved its max - a vote, each factor then exactly 1 - is
     // byte-identical and slower: 2211 -> 2251 ms of AF3's grid attention at 1,044 tokens, 111 -> 123 ms of
     // AF2's MSA column attention)
-    // SPEC (speculative softmax, BioIR's ClaudeKit kernel's idea): a tile whose every row stays within 2^8 of the warp's
-    // running maximum keeps it - its P exponentiated against the stale maximum (at most 2^8, an f16), the cross-lane
-    // maximum, the two rescale exponentials and the O and l rescale skipped; any row past it takes the full step for
-    // the warp (the first tile always). o / l is the same softmax whichever reference P was taken against
+    // SPEC (BioIR's ClaudeKit): reuse the maximum within this log2 rise.
+    // With half accumulators the +8 shift then keeps P <= 1/16. Allowing
+    // a rise of 8 gave P=1 and could overflow the weighted sum on long rows.
+    constexpr float maxRise = ACC16 ? 4.f : 8.f;
     __half2 hn[MT][2];
     float t0_[MT], t1_[MT];
 #pragma unroll
@@ -1357,7 +1357,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       if (tile > 0) {
         bool over = false;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) over |= t0_[mt] > mx[mt][0] + 8.f || t1_[mt] > mx[mt][1] + 8.f;
+        for (int mt = 0; mt < MT; ++mt) over |= t0_[mt] > mx[mt][0] + maxRise || t1_[mt] > mx[mt][1] + maxRise;
         full = __any_sync(~0u, over);
         if (!full) {
 #pragma unroll

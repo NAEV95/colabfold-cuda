@@ -16,12 +16,15 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <exception>
 #include <set>
 #include <fstream>
 #include <functional>
@@ -65,7 +68,7 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
 // printf through it (af2/src/af2.cu). Elsewhere nothing reads it
 #ifndef LF_LOG_DECLARED
-namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
+namespace lfio { inline thread_local FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
 // 🔴 A FATAL ERROR ENDS THE PROCESS WITH _exit, AND A SERVED JOB'S .done SAYS SO FIRST. exit() runs the static
 // destructors and the CUDA runtime's teardown while other threads - a background weight upload, the frame tap, --multi's
@@ -74,7 +77,7 @@ namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread
 // lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
 // and _exits - so a client sees a failed job at once, and served.py the process gone. The job's log is also copied to the
 // process's own stderr (lfdone::console): cf-ef2 --batch's client is a thread of this process, and ends with it.
-namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; }
+namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; inline thread_local bool failThrows = false; }
 [[noreturn]] inline void lfExit(int code) {
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
@@ -93,16 +96,31 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
 
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
 // crashed the process when --out named a folder that did not exist)
+struct JobFailure : std::runtime_error {
+  int code;
+  explicit JobFailure(const std::string& msg, int c = 1) : std::runtime_error(msg), code(c) {}
+};
+[[noreturn]] inline void lfFailJob(const std::string& msg, int code = 1) {
+  if (lfdone::failThrows || !lfdone::path.empty()) throw JobFailure(msg, code);
+  fprintf(stderr, "%s\n", msg.c_str());
+  lfExit(code);
+}
+template<class Fold> inline int runServedJob(Fold&& fold) {
+  try { return fold(); }
+  catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+}
+
 inline FILE* openOut(const std::string& path, const char* mode) {
   FILE* f = fopen(path.c_str(), mode);
-  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  if (!f) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
   return f;
 }
 // ...and closed: a write that failed on the way (a full disk, a quota) stops the job by name, where it left a truncated
 // file behind and the job reported success
 inline void closeOut(FILE* f, const std::string& path) {
   const bool bad = ferror(f) != 0;
-  if (fclose(f) != 0 || bad) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  if (fclose(f) != 0 || bad) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
 }
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
@@ -628,7 +646,7 @@ inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) 
 }
 inline void closeNpy(FILE* f, const std::string& path) {
   bool failed = ferror(f);
-  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+  if (fclose(f) || failed) lfFailJob("cannot finish writing " + path);
 }
 inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
   FILE* f = openNpy(path, shape);
@@ -989,27 +1007,48 @@ struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
-  void load(const std::string& dir) {
+  bool tryLoad(const std::string& dir, std::string& err) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
-    int seg = (int)segs.size();
+    if (!idx) { err = "no " + dir + "/model.idx"; return false; }
+    const int seg = (int)segs.size();
+    auto rollback = [&](int fd, const std::string& msg) {
+      if (fd >= 0) close(fd);
+      for (auto it = index.begin(); it != index.end();) {
+        if (it->second.seg == seg) it = index.erase(it);
+        else ++it;
+      }
+      err = msg;
+      return false;
+    };
     std::string line;
     while (std::getline(idx, line)) {
-      std::istringstream in(line); char kind; std::string name; in >> kind >> name;
+      if (line.empty()) continue;
+      std::istringstream in(line); char kind = 0; std::string name;
+      if (!(in >> kind >> name)) return rollback(-1, "malformed line in " + dir + "/model.idx");
       Entry e{kind, 0, 0, 0, seg};
-      if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
+      if (kind == 'm') {
+        if (!(in >> e.value)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+      } else {
+        if (!(in >> e.offset >> e.length))
+          return rollback(-1, "malformed tensor line for " + name + " in " + dir + "/model.idx");
+      }
+      if (index.count(name)) return rollback(-1, name + " is in two model directories");
       index[name] = e;
     }
+    if (idx.bad()) return rollback(-1, "cannot read " + dir + "/model.idx");
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
-    struct stat st; fstat(fd, &st);
+    if (fd < 0) return rollback(-1, "no " + dir + "/model.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) return rollback(fd, "cannot stat " + dir + "/model.bin");
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
     sg.fd = fd;
+    const size_t maxWords = bytes / 4;
     std::vector<Entry*> ts;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind != 'm') {
+      if (e.length > maxWords || e.offset > maxWords - e.length)
+        return rollback(fd, dir + "/model.bin is shorter than its index");
       if (hostOnly.count(name)) { e.devOffset = DROPPED; continue; }      // (read on the host alone: no device copy)
       ts.push_back(&e);
     }
@@ -1019,17 +1058,25 @@ struct Model {
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
+        if (e->offset + e->length > end) return rollback(fd, dir + "/model.bin: overlapping tensors");
         continue;
       }
+      if (at > SIZE_MAX - 3) return rollback(fd, dir + "/model.bin index overflow");
       at = (at + 3) / 4 * 4;
+      if (e->length > SIZE_MAX / 4 || at > SIZE_MAX / 4 - e->length)
+        return rollback(fd, dir + "/model.bin device size overflow");
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
+      if (end > maxWords) return rollback(fd, dir + "/model.bin is shorter than its index");
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
+    return true;
+  }
+  void load(const std::string& dir) {
+    std::string err;
+    if (!tryLoad(dir, err)) lfFailJob(err);
   }
   // af3-any-model's blob in `dir` (and a companion <model>.lm.npz beside it) under `prefix/`: every record as
   // `prefix/<scope>/<name>` with its rank and dims (`#r`, `#k`).
@@ -1368,6 +1415,7 @@ struct Model {
   // returns the names it held so the caches keyed on them can be cleared too
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
+    if (seg < 0 || (size_t)seg >= segs.size()) return names;
     for (auto it = index.begin(); it != index.end();) {
       if (it->second.seg == seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
@@ -1460,25 +1508,36 @@ struct Model {
       if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess ||
           cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) return false;
     const char* src = (const char*)s.data; char* dst = (char*)s.device;     // (src: only if already mapped)
-    size_t run = 0; bool readOk = true;
+    // (the readers take the file's number, not the segment: a [=] of a reference copies all it refers to, its runs too, for
+    // every piece - while another thread may be adding to it)
+    const int fd = s.fd; std::atomic<bool> readOk{true};
+    size_t run = 0;
     for (size_t off = 0, i = 0; off < s.bytes; off += CH, ++i) {
       int b = (int)(i % NB);
       if (i >= (size_t)NB && cudaEventSynchronize(ev[b]) != cudaSuccess) return false;
       size_t n = std::min(CH, s.bytes - off), per = (n + THREADS - 1) / THREADS;
-      std::vector<std::thread> pool;
-      for (int t = 0; t < THREADS; ++t) {
-        size_t lo = t * per; if (lo >= n) break;
-        size_t len = std::min(per, n - lo);
-        if (src) pool.emplace_back([=] { memcpy(stage[b] + lo, src + off + lo, len); });
-        else pool.emplace_back([=, &readOk] {
-          for (size_t got = 0; got < len;) {
-            ssize_t r = pread(s.fd, stage[b] + lo + got, len - got, (off_t)(off + lo + got));
-            if (r <= 0) { readOk = false; return; }
-            got += (size_t)r;
-          }
-        });
+      auto readPart = [src, fd, base = stage[b], off, per, n, &readOk](int t) noexcept {
+        const size_t lo = t * per;
+        if (lo >= n) return;
+        const size_t len = std::min(per, n - lo);
+        if (src) { memcpy(base + lo, src + off + lo, len); return; }
+        for (size_t got = 0; got < len;) {
+          ssize_t r = pread(fd, base + lo + got, len - got, (off_t)(off + lo + got));
+          if (r < 0 && errno == EINTR) continue;
+          if (r <= 0) { readOk = false; return; }
+          got += (size_t)r;
+        }
+      };
+      // The caller fills part 0 and any part whose reader could not start.
+      std::thread readers[THREADS - 1];
+      int next = 1;
+      for (; next < THREADS && next * per < n; ++next) {
+        try { readers[next - 1] = std::thread(readPart, next); }
+        catch (...) { break; }
       }
-      for (auto& th : pool) th.join();
+      readPart(0);
+      for (; next < THREADS; ++next) readPart(next);
+      for (auto& th : readers) if (th.joinable()) th.join();
       if (!readOk) return false;
       // every run's part inside this piece, to where it lands
       while (run < s.runs.size() && s.runs[run].src + s.runs[run].bytes <= off) ++run;
@@ -1633,6 +1692,10 @@ inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
 // ...and what the fold will make of its weights once it runs (the caches modules build on first use - af3's trunk.cuh,
 // familyCacheBytes): not yet held when the room is measured, so taken off it here and kept back by the fit check
 inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
+inline LF_TLS size_t RESIDENT_CACHE_BYTES = 0;
+inline size_t pendingCacheBytes() {
+  return FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
+}
 // ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
 // its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
 // 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free
@@ -1645,7 +1708,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes();
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)
@@ -2154,7 +2217,7 @@ inline void serveJobs(const std::string& dir, const char* name,
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       if (FILE* log = fopen((base + ".log").c_str(), "w")) {
         lfio::log = log;
-        code = fold(input, flags);
+        code = runServedJob([&] { return fold(input, flags); });
         fclose(log); lfio::log = nullptr;
       } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
@@ -2165,7 +2228,7 @@ inline void serveJobs(const std::string& dir, const char* name,
         int saved = dup(1), savedErr = dup(2);
         dup2(log, 1); dup2(log, 2); close(log);
         lfdone::log = base + ".log"; lfdone::console = savedErr;
-        code = fold(input, flags);
+        code = runServedJob([&] { return fold(input, flags); });
         lfdone::console = -1;
         fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       }
@@ -2285,6 +2348,12 @@ inline const float* W(const std::string& k) {
   return WF[k] = const_cast<float*>(M.dev(k));
 }
 inline void deviceWeight(const std::string& k, float* p, size_t n) { WF[k] = p; WLEN[k] = n; }
+// A named slice is owned by its parent allocation.
+inline LF_TLS std::set<std::string> WF_VIEW;
+inline void viewWeight(const std::string& k, const float* p, size_t n) {
+  deviceWeight(k, const_cast<float*>(p), n);
+  WF_VIEW.insert(k);
+}
 // The concatenation on the device from its copies of the parts. concatColumns returns `key`, under
 // which W()/Wh() serve the (C, sum of widths) result.
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld) {   // dst[c][o] = src[o][c]
@@ -2734,6 +2803,9 @@ inline void forgetDerivedWeights() {
   CK(lfDeviceSynchronize());
   for (auto& [k, h] : WH) if (!WH_MIRROR.count(k)) { if (WH_POOL.erase(h)) CK(cudaFreeAsync(h, STREAM)); else CK(lfFree(h)); }
   WH.clear(); WH_MIRROR.clear(); WH_AT.clear(); WH_POOL.clear();
+  for (auto& f : FORGET_HOOKS) f();
+  for (const auto& k : WF_VIEW) { WF.erase(k); WLEN.erase(k); }
+  WF_VIEW.clear();
   for (auto& s : M.segs) { for (auto& [g, h] : s.halfMirrors) CK(lfFree(h)); s.halfMirrors.clear(); }
   for (auto it = WF.begin(); it != WF.end();) {
     if (M.has(it->first) && it->second == M.dev(it->first)) { ++it; continue; }
@@ -2741,7 +2813,6 @@ inline void forgetDerivedWeights() {
     else CK(lfFree(it->second));
     WLEN.erase(it->first); it = WF.erase(it);
   }
-  for (auto& f : FORGET_HOOKS) f();
 }
 inline LF_TLS std::map<std::string, int*> IDEV;
 inline const int* Idev(const std::string& k) {
@@ -2759,6 +2830,8 @@ inline void forgetEntries(const std::vector<std::string>& names) {
     }
     WF.erase(k); WLEN.erase(k); IDEV.erase(k); WH_AT.erase(k);
   }
+  // Unloaded segments retain their slot on this branch. The index tracks live entries.
+  if (M.index.empty()) { forgetDerivedWeights(); CONCAT.clear(); WLEN.clear(); }
 }
 inline const float* Fdev(const std::string& k) {     // non-weight float inputs (batch fields)
   return W(k);
@@ -2891,6 +2964,7 @@ struct AsyncTap {
   std::vector<Slot> slots; cudaStream_t copy = nullptr;
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
   std::thread writer; int dropped = 0;
+  std::exception_ptr error;
   // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
   void reserve(int count, size_t bytes) {
     bytes = (bytes + 255) / 256 * 256;         // (an offer rounds each part so)
@@ -2924,7 +2998,15 @@ struct AsyncTap {
     CK(cudaStreamWaitEvent(copy, sl.ready, 0));
     CK(cudaMemcpyAsync(sl.host, sl.dev, total, cudaMemcpyDeviceToHost, copy));
     CK(cudaEventRecord(sl.copied, copy));
-    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log}); }   // (the offering thread's log)
+    try {
+      std::lock_guard<std::mutex> lock(mu);
+      queue.push_back({k, std::move(offsets), std::move(done), lfio::log});
+    } catch (...) {
+      CK(cudaEventSynchronize(sl.copied));
+      { std::lock_guard<std::mutex> lock(mu); sl.busy = false; --pending; }
+      cv.notify_all();
+      throw;
+    }
     cv.notify_one();
     return true;
   }
@@ -2942,8 +3024,18 @@ struct AsyncTap {
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
   void drain() {
-    std::unique_lock<std::mutex> lock(mu);
-    cv.wait(lock, [this] { return pending == 0; });
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [this] { return pending == 0; });
+      err = error; error = nullptr;
+    }
+    if (err) {
+      try { std::rethrow_exception(err); }
+      catch (const JobFailure& e) { lfFailJob(e.what(), e.code); }
+      catch (const std::exception& e) { lfFailJob(std::string("frame writer: ") + e.what()); }
+      catch (...) { lfFailJob("frame writer failed"); }
+    }
   }
   void loop() {
     for (;;) {
@@ -2953,9 +3045,16 @@ struct AsyncTap {
       Slot& sl = slots[job.slot];
       CK(cudaEventSynchronize(sl.copied));                // (this thread waits; the fold does not)
       lfio::log = job.log;                                 // (its lines in the job's log: --multi's threads each have one)
-      job.done(sl.host, job.offsets);
+      std::exception_ptr caught;
+      lfdone::failThrows = true;
+      try { job.done(sl.host, job.offsets); }
+      catch (...) { caught = std::current_exception(); }
+      lfdone::failThrows = false;
       lfio::log = nullptr;
-      { std::lock_guard<std::mutex> lock(mu); sl.busy = false; --pending; }
+      { std::lock_guard<std::mutex> lock(mu);
+        if (caught && !error) error = caught;
+        sl.busy = false; --pending;
+      }
       cv.notify_all();
     }
   }
@@ -2987,7 +3086,10 @@ inline bool writeWhole(const std::string& path, const void* data, size_t bytes) 
   int why = errno;
   if (f && fclose(f) != 0) { if (ok) why = errno; ok = false; }
   if (ok && rename(tmp.c_str(), path.c_str()) != 0) { why = errno; ok = false; }
-  if (!ok) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(why)); if (f) unlink(tmp.c_str()); }
+  if (!ok) {
+    if (f) unlink(tmp.c_str());
+    lfFailJob("cannot write " + path + ": " + strerror(why));
+  }
   return ok;
 }
 // a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j

@@ -1924,11 +1924,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   const half* Wb = paddedFeat2dWeight(P(A + "/feat_2d_weights", blk), C, H);
   size_t biasN = (size_t)H * L * stride;
   half* bias = scratch<half>("fbias.bias", biasN);
-  static LF_TLS half* zeroedBias = nullptr; static LF_TLS size_t zeroedBiasN = 0;
-  if (stride != L && (bias != zeroedBias || biasN > zeroedBiasN)) {
-    CK(cudaMemsetAsync(bias, 0, biasN * 2, STREAM));                // the padding columns (once per buffer)
-    zeroedBias = bias; zeroedBiasN = biasN;
-  }
+  // The same address can contain another use of this scratch slot, or a different row length.
+  if (stride != L)
+    CK(cudaMemset2DAsync(bias + L, (size_t)stride * sizeof(half), 0, (size_t)(stride - L) * sizeof(half),
+                         (size_t)H * L, STREAM));
   const float* mask = pairOnes ? nullptr : pairMask;
   float scale = 1.f / sqrtf((float)w.D);
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection

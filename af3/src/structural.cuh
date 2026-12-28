@@ -195,7 +195,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
       size_t lo = std::max<size_t>(start[k], a), hi = std::min<size_t>(start[k + 1], a + cnt);
       if (lo >= hi) continue;
       std::string w = E + "pairBlockProj#" + std::to_string(k);
-      if (!WF.count(w)) deviceWeight(w, (float*)W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
+      if (!WF.count(w)) viewWeight(w, W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
       linear<float, float>(gathered + (lo - a) * C, projected + (lo - a) * C, hi - lo, C, C, w);
     }
     auto scatter = [&](auto* out) {

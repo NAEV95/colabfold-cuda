@@ -19,11 +19,11 @@ struct Host {
   std::vector<float> atomFeat, pos, tokFeat, charge, bonds, tDist, tPb, tUv, tFr;
 };
 inline std::vector<int> ints(const std::string& k, size_t n) {
-  if (!M.has(k) || M.len(k) != n) { fprintf(stderr, "ofold: the input has no %s of %zu (re-featurise it)\n", k.c_str(), n); lfExit(1); }
+  if (!M.has(k) || M.len(k) != n) lfFailJob("ofold: the input has no " + k + " of " + std::to_string(n) + " (re-featurise it)");
   const int* p = M.i(k); return std::vector<int>(p, p + n);
 }
 inline std::vector<float> floats(const std::string& k, size_t n) {
-  if (!M.has(k) || M.len(k) != n) { fprintf(stderr, "ofold: the input has no %s of %zu (re-featurise it)\n", k.c_str(), n); lfExit(1); }
+  if (!M.has(k) || M.len(k) != n) lfFailJob("ofold: the input has no " + k + " of " + std::to_string(n) + " (re-featurise it)");
   const float* p = M.f(k); return std::vector<float>(p, p + n);
 }
 inline Host readInput() {
@@ -288,7 +288,7 @@ inline std::vector<float> plddtOf(const std::vector<float>& logits, int A, int b
 }
 inline void writeOfoldPdb(const std::string& tmpl, const std::string& out, const float* x, const std::vector<float>& plddt) {
   std::ifstream in(tmpl);
-  if (!in) { fprintf(stderr, "no %s (cpp/featurise writes it with the OFold input)\n", tmpl.c_str()); lfExit(1); }
+  if (!in) lfFailJob("no " + tmpl + " (cpp/featurise writes it with the OFold input)");
   FILE* f = openOut(out, "w");
   std::string line;
   while (std::getline(in, line)) {
@@ -320,10 +320,17 @@ struct OfoldOut {
 inline OfoldOut ofoldOutputs(const Host& h, const std::string& dir, const std::vector<float>& dist) {
   OfoldOut o; const int T = h.T;
   std::ifstream in(dir + "/confidence.template.json");
-  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise writes it with the OFold input)\n", dir.c_str()); lfExit(1); }
+  if (!in) lfFailJob("no " + dir + "/confidence.template.json (cpp/featurise writes it with the OFold input)");
   o.ref = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-  if ((int)o.ref.get("tokens")->arr.size() != T) { fprintf(stderr, "confidence.template.json names other tokens than the input's %d\n", T); lfExit(1); }
-  for (auto& row : o.ref.get("atoms")->arr) {
+  for (const char* name : {"tokens", "token_chain_ids", "token_res_ids"}) {
+    const Json* col = o.ref.get(name);
+    if (!col || (int)col->arr.size() != T)
+      lfFailJob("confidence.template.json needs " + std::to_string(T) + " entries for " + name);
+  }
+  const Json* atoms = o.ref.get("atoms");
+  if (!atoms || (int)atoms->arr.size() != h.A)
+    lfFailJob("confidence.template.json needs " + std::to_string(h.A) + " atom rows");
+  for (auto& row : atoms->arr) {
     const auto& v = row.arr; ScoreAtom a;
     a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num; a.res = a.comp = v[3].str; a.name = v[4].str;
     a.element = v[5].str; a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
@@ -463,10 +470,25 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
 inline int foldOne(const Opts& o) {
   const auto tStart = std::chrono::steady_clock::now();
   const bool oracle = M.has("oracle/tap/token_embedding");
+  if (oracle) ORACLE_BAD = 0;
   Host h = readInput();
   if (!oracle) augmentReferences(h, o.seed);
-  std::vector<void*> owned;
-  Ctx c = buildCtx(h, owned);
+  // The context uploads, the current MSA pass and both retained tmpf
+  // results also need owners on oracle returns and failed served jobs.
+  struct FoldStorage {
+    std::vector<void*> owned, pass;
+    Trunk t{};
+    DenoiseCtx d{};
+    ~FoldStorage() {
+      fr(t.emb);
+      fr(d.atomCond);
+      CK(cudaStreamSynchronize(STREAM));
+      for (void* q : pass) CK(cudaFree(q));
+      for (void* q : owned) CK(cudaFree(q));
+      freeFoldOwned();
+    }
+  } storage;
+  Ctx c = buildCtx(h, storage.owned);
   printf("OFold: %d tokens, %d atoms, %d MSA rows, %d template slots%s\n", c.T, c.A, c.S, c.NT, oracle ? " (oracle)" : "");
   auto t0 = std::chrono::steady_clock::now();
   if (oracle) {
@@ -474,7 +496,7 @@ inline int foldOne(const Opts& o) {
     moeSeam("pf0_pair", L{"pairformer_stack/blocks/pair_update/transition/feed_forward/", 0});
     moeSeam("pf0_single", L{"pairformer_stack/blocks/single_transition/feed_forward/", 0});
   }
-  Trunk t{};
+  Trunk& t = storage.t;
   trunkInit(c, t);
   if (oracle) {
     seam("token embedding", down(t.emb, (size_t)c.T * t.Ce), "tap/token_embedding");
@@ -487,11 +509,12 @@ inline int foldOne(const Opts& o) {
   } else rows = drawRows(c.S, o.recycles + 1, o.seed);
   std::map<std::string, std::vector<float>> taps;
   for (size_t p = 0; p < rows.size(); ++p) {
-    std::vector<void*> passOwned;
+    auto& passOwned = storage.pass;
     MsaPass mp = msaPass(c, h, rows[p], passOwned);
     trunkPass(c, t, mp, c.pairMask, oracle ? &taps : nullptr, (int)p);
     CK(cudaStreamSynchronize(STREAM));
     for (void* q : passOwned) CK(cudaFree(q));
+    passOwned.clear();
     if (oracle)
       for (const char* k : {"msa_pair_", "single_", "pair_"}) {
         const std::string n = k + std::to_string(p);
@@ -525,7 +548,8 @@ inline int foldOne(const Opts& o) {
     dist = distogram(c, t);
     seam("distogram (oracle trunk)", dist, "conf/distogram_logits");
   }
-  DenoiseCtx d = denoiseContext(c, t);
+  DenoiseCtx& d = storage.d;
+  d = denoiseContext(c, t);
   const size_t Q = (size_t)c.NW * WQ * WK;
   if (oracle) {
     seam("denoiser single", down(d.single, (size_t)c.T * d.Cs), "ctx/single");
@@ -625,7 +649,7 @@ inline int foldOne(const Opts& o) {
       writeOfoldConfidences(stem + name, h, oo, r);
     }
   }
-  if (!std::isfinite(bestScore)) { fprintf(stderr, "ofold: no sample has a finite ranking score (the fold is not finite)\n"); lfExit(1); }
+  if (!std::isfinite(bestScore)) lfFailJob("ofold: no sample has a finite ranking score (the fold is not finite)");
   if (o.out != "/dev/null") {
     writeOfoldPdb(tmpl, o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
     writeOfoldConfidences(o.out, h, oo, bestR);
@@ -638,9 +662,6 @@ inline int foldOne(const Opts& o) {
     printf("fold 1: trunk %.1f ms (%zu passes), diffusion %.1f ms (%d steps x %d), total %.1f ms\n", trunkS * 1e3, rows.size(),
            sampleS * 1e3, o.steps, o.samples, std::chrono::duration<double, std::milli>(now - tStart).count());
   }
-  CK(cudaStreamSynchronize(STREAM));
-  for (void* q : owned) CK(cudaFree(q));
-  freeFoldOwned();
   return 0;
 }
 
@@ -760,8 +781,18 @@ inline int ofoldMain(int argc, char** argv) {
       }
     }
     const int seg = (int)M.segs.size();
-    M.load(job.dir);
-    if (!job.oracle.empty()) M.load(job.oracle);
+    struct JobInputs {
+      int first;
+      ~JobInputs() {
+        CK(cudaDeviceSynchronize());
+        // Drop the optional oracle as well, including on single-segment loaders.
+        for (int s = (int)M.segs.size() - 1; s >= first; --s)
+          forgetEntries(M.unload(s));
+      }
+    } inputs{seg};
+    std::string err;
+    if (!M.tryLoad(job.dir, err)) lfFailJob(err);
+    if (!job.oracle.empty() && !M.tryLoad(job.oracle, err)) lfFailJob(err);
     for (int s = seg; s < (int)M.segs.size(); ++s) M.upload(s);
     int code;
     if (!M.flag("ofold")) { fprintf(stderr, "%s is not an OFold input (featurise it with --model=ofold)\n", job.dir.c_str()); code = 1; }
@@ -770,8 +801,6 @@ inline int ofoldMain(int argc, char** argv) {
       if (!jobSeed && M.has("ofold.seed")) job.seed = (uint64_t)M.meta("ofold.seed");
       code = foldOne(job);
     }
-    CK(cudaDeviceSynchronize());
-    forgetEntries(M.unload(seg));
     return code;
   };
   if (!serveDir.empty()) {

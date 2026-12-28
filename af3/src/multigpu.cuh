@@ -37,7 +37,7 @@ struct Shm {
   Slot slot[MAX_SLOTS];
 };
 inline LF_TLS Shm* SHM = nullptr;
-inline LF_TLS bool FINISHED = false;
+inline LF_TLS std::atomic<bool> FINISHED{false};
 inline LF_TLS std::vector<pid_t> CHILDREN;
 
 inline void abortAll() { if (SHM) SHM->abort.store(1); }
@@ -62,10 +62,10 @@ inline bool peerDied() { return RANK == 0 ? CHILD_FAILED.load() : getppid() != S
 // sits in a kernel, not in a host loop that could notice - this thread notices instead and ends the process (a
 // peer's failure, or the abort flag another rank set) rather than leave it waiting for ever.
 inline void watchdog() {
-  std::thread([] {
-    std::vector<pid_t> live = CHILDREN;
+  std::thread([live = CHILDREN]() mutable {
     for (;;) {
       usleep(20000);
+      if (FINISHED.load()) return;
       if (RANK == 0)
         for (size_t k = 0; k < live.size();) {
           int st = 0;
@@ -136,14 +136,20 @@ inline void launch(int world) {
   if (world > MAX_RANKS) { fprintf(stderr, "at most %d GPUs\n", MAX_RANKS); lfExit(1); }
   std::string path = "/dev/shm/localfold-mg-" + std::to_string(getpid());
   int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
-  if (fd < 0 || ftruncate(fd, sizeof(Shm)) != 0) { perror("mg shared mapping"); lfExit(1); }
-  SHM = (Shm*)mmap(nullptr, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  close(fd); unlink(path.c_str());               // (the mapping outlives the name)
-  new (SHM) Shm();
+  if (fd < 0) { perror("mg shared mapping"); lfExit(1); }
+  unlink(path.c_str());                        // (the open descriptor suffices until mmap)
+  if (ftruncate(fd, sizeof(Shm)) != 0) { perror("mg shared mapping"); close(fd); lfExit(1); }
+  void* map = mmap(nullptr, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) { perror("mg shared mapping"); close(fd); lfExit(1); }
+  close(fd);
+  SHM = new (map) Shm();
   SHM->pid[0] = getpid();
   const std::string runId = std::to_string(getpid());        // (the run's id, taken before any rank exists)
   for (int r = 1; r < world; ++r) {
     pid_t p = fork();
+    // A missing rank can never arrive. In particular -1 passed to waitpid
+    // means any child, so the watchdog cannot recover a failed fork.
+    if (p < 0) { perror("mg fork"); abortAll(); lfExit(1); }
     if (p == 0) { RANK = r; CHILDREN.clear(); prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != SHM->pid[0]) _exit(1); break; }
     CHILDREN.push_back(p);
   }

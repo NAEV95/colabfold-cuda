@@ -338,6 +338,12 @@ static int foldMain(int argc, char** argv) {
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
+  auto heldBytes = [] {
+    uint64_t used = 0;
+    CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
+    return used;
+  };
+  const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
@@ -358,13 +364,17 @@ static int foldMain(int argc, char** argv) {
   holdFiles(inputs[which], {"template.pdb", "components.txt", "chain_ids.txt"});     // (read again when the structure is written: structure.h)
   const bool hadTemplate = heldFiles().count(inputs[which] + "/template.pdb") > 0;
   M.load(inputs[which]);
+  if (!M.has("batch.tokens")) lfFailJob(inputs[which] + "/model.idx is incomplete: it has no batch.tokens");
   if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "af3: the input %s was removed while it was being read\n", inputs[which].c_str()); return 1;
   }
   if (!hadTemplate)      // (an older exporter's input, or an incomplete copy of one)
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
-  SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
+  // Measure before this input allocates its MSA or recycled pair.
+  const uint64_t held = heldBytes();
+  RESIDENT_CACHE_BYTES = haveWeights && held > initialHeld ? held - initialHeld : 0;
+  SHORT_PAIR_OWN = 0;
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
@@ -504,13 +514,18 @@ static int foldMain(int argc, char** argv) {
   }
 
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
+  if (mg::WORLD > 1 &&
+      (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty())) {
+    if (mg::RANK == 0) fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n");
+    return 1;
+  }
   int tokens = (int)M.meta("batch.tokens");
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
-  if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
+  if (mg::WORLD == 1 && !embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   !saveEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
@@ -535,8 +550,31 @@ static int foldMain(int argc, char** argv) {
   // 988 tokens x 5 samples took 13.7 s so against 17.1 sharded (18.8 on one GPU), 2,964 took 186.8 against 139.7 - the
   // crossover not measured, ~1,700 (their geometric middle); over NVLink (~60 GB/s) the split trunk wins at 988 already.
   const size_t nRuns = seedList.size() * samples;
+  const size_t batchRuns = std::max<size_t>(samples, 10);
+  const int pairCh = (int)M.meta("trunk.embedder.pairChannels");
+  bool replicaMsaRoom = true;
+  // makeTrunk reserves the whole native pool on every rank even on passes drawing very few rows.
+  // Only the pair is split. Count a lower bound on simultaneous arrays, before timing the link.
+  if (mg::WORLD > 1 && MSA_DRAW != "prefix" && M.flag("trunk.dialect.msaNativeSample") &&
+      M.meta("batch.numMsa", 0) >= 1024 && M.meta("batch.sequences") > 1024) {
+    size_t f, t; deviceMemInfo(&f, &t);
+    for (auto& [name, slot] : SCRATCH) f += slot.second;
+    const size_t least = mg::minOverRanks(f);
+    const int rows = (int)M.meta("batch.sequences");
+    const double channels = M.meta("trunk.embedder.msaChannels") + 3.0 + (M.meta("batch.msaPairedBits", 0) > 0);
+    const double common = (double)rows * tokens * channels * 4 + (double)tokens * tokens * 4;  // incl. pairMask
+    const double pairRow = (double)tokens * pairCh * 2;     // at least bf16
+    const double shard = common + sh::maxStored(tokens) * pairRow;
+    if (shard > least) {
+      if (mg::RANK == 0)
+        fprintf(stderr, "%d tokens with %d MSA rows need at least %.2f GB per GPU even sharded, %.2f GB available "
+                "on the smallest rank - try --max-msa below 1024\n", tokens, rows, shard / 1e9, least / 1e9);
+      return 1;
+    }
+    replicaMsaRoom = common + tokens * pairRow <= least;
+  }
   bool repl = false;
-  if (mg::WORLD > 1 && nRuns > 1 && nRuns <= std::max<size_t>(samples, 10)) {
+  if (mg::WORLD > 1 && replicaMsaRoom && nRuns > 1 && nRuns <= batchRuns) {
     const int Cp = (int)M.meta("trunk.embedder.pairChannels");
     if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, pairStays16(tokens, Cp, fast, keep16), true))) {
       const double rate = mg::pushRate();
@@ -545,10 +583,20 @@ static int foldMain(int argc, char** argv) {
                                 repl ? "the trunk whole on each, the samples dealt" : "the pair sharded");
     }
   }
+  if (mg::WORLD > 1 && !repl) {
+    // The split triangles assume square projections and have no path for HelixFold3's biases.
+    const std::string tmplOut = "trunk.template.blocks.0.triangleMultiplicationOutgoing.outputProjection";
+    const size_t len = hasW(tmplOut) ? lenW(tmplOut) : 0, side = (size_t)std::llround(std::sqrt((double)len));
+    if (M.flag("confidence.hf3") || side * side != len ||
+        (sh::ON && M.has("trunk.pairMixerBlocks.0.singleChannels"))) {
+      if (mg::RANK == 0) fprintf(stderr, "this model has no split trunk yet: fold it on one GPU (no --gpus)\n");
+      return 1;
+    }
+  }
   if (repl) sh::ON = false;
-  if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
-  if (!openddeFits(tokens, fast)) return 1;
+  if (!(mg::WORLD > 1 && sh::ON) &&
+      !mg::minOverRanks(foldFits(tokens, pairCh, pairStays16(tokens, pairCh, fast, keep16)))) return 1;
+  if (!embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
   // of them (the one with least room, so that every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
@@ -567,15 +615,23 @@ static int foldMain(int argc, char** argv) {
   const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
     mg::minOverRanks(foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
                      wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels")));
-  // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
-  // where that pair would not fit one GPU)
+  // Only rank 0 allocates the gathered pair in pairOntoRank0. All peers leave before the head.
   const bool confOnRank0 = mg::WORLD > 1 && sh::ON && !confidenceShardable();
-  if (confOnRank0 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                               pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true)) {
-    fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit one GPU\n", tokens);
-    return 1;
+  if (confOnRank0) {
+    const bool fits = mg::RANK != 0 || foldFits(tokens, pairCh, pairStays16(tokens, pairCh, fast, keep16), true);
+    if (!fits)
+      fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit GPU 0\n", tokens);
+    if (!mg::minOverRanks(fits)) return 1;
   }
-  if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
+  if (mg::WORLD > 1 && sh::ON) {
+    // Peers leave after the first batch. Refuse before writing part of a larger request.
+    const size_t limit = oneCardPast ? batchRuns : 10;
+    if (nRuns > limit) {
+      if (mg::RANK == 0) fprintf(stderr, "a sharded pair: at most %zu seed x sample runs in one batch, got %zu\n", limit, nRuns);
+      return 1;
+    }
+    SHORT_PAIR_SHARE = mg::WORLD;
+  }
   const bool allowPair16 = fast && !pairFp32;
   t = makeTrunk(nullptr, msaCap, allowPair16, tfDev);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
@@ -586,9 +642,6 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD > 1) {
     // several GPUs (--gpus=N, multigpu.cuh): the trunk pair in a buffer every rank can read, the pair updates'
     // work split between them; the rest of the fold on rank 0
-    if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty()) {
-      fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n"); return 1;
-    }
     if (repl) printf("trunk: whole on each of %d GPUs, the samples dealt\n", mg::WORLD);
     else GRAPHS = false;                                        // (a capture cannot hold a host barrier)
     if (repl) { if (!framesDir.empty()) { fprintf(stderr, "a replicated trunk: no --frames yet\n"); return 1; } }
@@ -682,10 +735,19 @@ static int foldMain(int argc, char** argv) {
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
     };
     cudaGraphExec_t trunkGraph = nullptr;
+    struct GraphGuard {
+      cudaGraphExec_t& graph;
+      void release() { if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; } }
+      ~GraphGuard() { release(); }
+    } trunkGuard{trunkGraph};
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
     const bool tapContacts = !framesDir.empty() && M.has("batch.contactClasses");
+    struct ContactGuard {
+      bool active;
+      ~ContactGuard() { if (active) try { TAP().drain(); } catch (...) {} }
+    } contactGuard{tapContacts};
     // chai-1 counts its recycles as TOTAL passes (chai-lab's num_trunk_recycles, af3-any-model's num_trunk_passes),
     // where AlphaFold 3's are passes after the first: the page's 3 is chai-lab's own default of 3 passes
     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
@@ -768,7 +830,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
-    if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
+    trunkGuard.release();
     CK(cudaDeviceSynchronize());
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
@@ -863,6 +925,7 @@ static int foldMain(int argc, char** argv) {
     }
     // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
     if (embeddingsOnly) {
+      if (tapContacts) TAP().drain();
       if (profiling) prof::stop(40);
       releaseScratch();
       return 0;
@@ -870,6 +933,16 @@ static int foldMain(int argc, char** argv) {
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
     bool structural = M.flag("trunk.dialect.structuralTokens");
     Structural st;
+    struct StructuralGuard {
+      Structural& s;
+      void release() {
+        if (!s.single && !s.pair) return;
+        DIFF_EXTRA_BIAS = nullptr;
+        for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask}) if (p) CK(cudaFree(p));
+        s = Structural{};
+      }
+      ~StructuralGuard() { release(); }
+    } structuralGuard{st};
     // (chai-1's diffusion reads its own projection of the token features, not the trunk's: SEPARATE_STRUCTURE_TARGET_FEAT)
     const float *dS = t.single, *dP = t.pair, *dSeq = t.seqMask;
     const float* dTf = M.flag("trunk.dialect.chaiTokenEmbedding") ? TARGET_FEAT_STRUCTURE : t.targetFeat;
@@ -921,6 +994,7 @@ static int foldMain(int argc, char** argv) {
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
     DiffusionFold df;
+    GraphGuard diffusionGuard{df.graph};
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
@@ -966,17 +1040,15 @@ static int foldMain(int argc, char** argv) {
     // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
-    size_t perBatch = std::max<size_t>(samples, 10);
+    size_t perBatch = batchRuns;
     if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
-    if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
     if (c0 > 0) {
-      if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
-      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      diffusionGuard.release();
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -1304,6 +1376,7 @@ static int foldMain(int argc, char** argv) {
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, ids = chainNames()] {
+        lfdone::failThrows = true;   // return the error to the owning thread through the future
         chainNames() = ids;  // The writer thread has its own chain labels.
         dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
@@ -1315,7 +1388,12 @@ static int foldMain(int argc, char** argv) {
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
-    for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    std::string hostError;
+    for (auto& w : hostWork) {
+      try { w.get(); }
+      catch (const std::exception& e) { if (hostError.empty()) hostError = std::string("Error: ") + e.what(); }
+    }
+    if (!hostError.empty()) lfFailJob(hostError);
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1325,7 +1403,8 @@ static int foldMain(int argc, char** argv) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
-      if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
+      if (!std::isfinite(dp->score))
+        lfFailJob("sample " + std::to_string(dp->k) + ": ranking score " + std::to_string(dp->score) + " is not finite");
       // (Boltz's affinity head reads the pass's sample of highest ipTM: boltz2.py argsort(iptm, descending)[0])
       if (affinityPass && dp->ck.iptm == dp->ck.iptm && (affinityX.empty() || dp->ck.iptm > affinityIptm)) {
         affinityIptm = dp->ck.iptm; affinityX = dp->xk;
@@ -1339,10 +1418,11 @@ static int foldMain(int argc, char** argv) {
     for (auto& name : pending) {
       if (bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
       else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
-        fprintf(stderr, "Error: cannot write %s: %s\n", name.c_str(), strerror(errno)); lfExit(1);
+        lfFailJob("Error: cannot write " + name + ": " + strerror(errno));
       }
     }
     trunkMs += ms(f0, f1);
+    if (contactGuard.active) { contactGuard.active = false; TAP().drain(); }
     if (lastGroup && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
@@ -1353,16 +1433,13 @@ static int foldMain(int argc, char** argv) {
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
       closeOut(rf, stem + "_ranking_scores.csv");
     }
-    if (structural) {
-      DIFF_EXTRA_BIAS = nullptr;
-      for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) CK(cudaFree(p));
-    }
+    if (structural) structuralGuard.release();
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
     if (lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
       const int n = t.n;
-      if (affinityX.empty()) { fprintf(stderr, "Boltz-2's affinity pass: no sample has an ipTM to choose by\n"); lfExit(1); }
+      if (affinityX.empty()) lfFailJob("Boltz-2's affinity pass: no sample has an ipTM to choose by");
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       const int* pbI = M.i("batch.tokenAtomsToPseudoBeta.indices");
       const float* pbM = M.f("batch.tokenAtomsToPseudoBeta.mask");
@@ -1370,7 +1447,7 @@ static int foldMain(int argc, char** argv) {
       auto flagAt = [&](const char* k, int i) { return M.has(k) && M.i(k)[i] != 0; };
       std::vector<float> host((size_t)n * 5);      // rep (n x 3: Boltz's token_to_rep_atom, AF3's pseudo-beta), binder, receptor
       for (int i = 0; i < n; ++i) {
-        if (!(pbM[i] > 0)) { fprintf(stderr, "token %d has no representative atom for the affinity head\n", i); lfExit(1); }
+        if (!(pbM[i] > 0)) lfFailJob("token " + std::to_string(i) + " has no representative atom for the affinity head");
         for (int k = 0; k < 3; ++k) host[(size_t)i * 3 + k] = affinityX[(size_t)pbI[i] * 3 + k];
         host[(size_t)n * 3 + i] = binderOf[i] ? 1.f : 0.f;
         host[(size_t)n * 4 + i] = flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i) ? 0.f : 1.f;
@@ -1390,7 +1467,7 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
@@ -1407,7 +1484,7 @@ static int foldMain(int argc, char** argv) {
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
     if (profiling) prof::stop(40);
     }
-    if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    diffusionGuard.release();
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
@@ -1452,7 +1529,8 @@ static int foldMain(int argc, char** argv) {
     fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
     printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", recycles, steps, samples);
     const int seg2 = (int)M.segs.size();
-    const int code = runInput(1);
+    // Catch a served failure here so the second pass still restores the first pass's settings.
+    const int code = lfdone::path.empty() ? runInput(1) : runServedJob([&] { return runInput(1); });
     CK(cudaDeviceSynchronize());
     freeTrunk(t);
     CHIRALITY = Chirality{};
@@ -1544,9 +1622,15 @@ static int foldMain(int argc, char** argv) {
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
-      int code = affinityChain.empty() ? runInput(0) : foldWithAffinity();
+      const bool savedTf32 = F32_TF32;
+      int code = runServedJob([&] { return affinityChain.empty() ? runInput(0) : foldWithAffinity(); });
       CK(cudaDeviceSynchronize());
       freeTrunk(t); CHIRALITY = Chirality{};
+      if (code) {
+        releaseScratch();
+        NS = 1; F32_TF32 = savedTf32; LEVER_FLOOR = 0;
+        affinityFirstX.clear(); HF3_CONF_POSITIONS = nullptr;
+      }
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);

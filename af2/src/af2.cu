@@ -494,6 +494,20 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
   CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
   float* single = dalloc((size_t)L * 384);
+  cudaGraphExec_t graph = nullptr;
+  bool released = false;
+  auto release = [&] {
+    if (released) return;
+    released = true;
+    if (graph) CK(cudaGraphExecDestroy(graph));
+    SLOT_CAPTURED.clear();
+    for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) if (p) CK(lfFree(p));
+  };
+  struct ReleaseGuard {
+    decltype(release)& fn;
+    bool& released;
+    ~ReleaseGuard() { if (!released) { CK(cudaStreamSynchronize(STREAM)); fn(); } }
+  } releaseGuard{release, released};
   // --frames: the pass tap (see FRAMES_DIR) - host copies of what a pass's PDB needs, taken once
   std::vector<int> hAatype, hRi, hAsym; int hFirstAsym = 0;
   std::vector<double> passReference; double passCentre[3] = {};
@@ -675,7 +689,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
     }
   };
-  cudaGraphExec_t graph = nullptr;
   // every pass after the first replays one graph of the pass's ~1,500-1,700 kernels: a replay closes the gaps between
   // launches, ~2 ms a pass at any length (A100: 68 residues 63.8 -> 57.7 ms over 4 passes, 261 301.5 -> 294.3). The
   // graph is captured right after pass 0 is LAUNCHED, while the GPU runs it - capturing is ~5 ms of host time and
@@ -693,7 +706,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
   if (!warm) lastShape = shape;
+  // rest() selects paths on the host from the masks of this pass.
+  auto maskKinds = [&] { return (t.msaOnes ? 1 : 0) | (t.extraOnes ? 2 : 0) | (t.extraZeros ? 4 : 0); };
+  int graphKinds = -1;
   auto capture = [&] {
+    graphKinds = maskKinds();
     cudaGraph_t g;
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
@@ -814,6 +831,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     previous37 = std::move(now);
     return stop;
   };
+  // Queued pass callbacks borrow the arrays above. Finish before those arrays leave scope.
+  struct PassGuard {
+    bool active;
+    ~PassGuard() { if (active) try { TAP().drain(); } catch (...) {} }
+  } passGuard{tapPasses};
   for (int pass = 0; pass < passes; ++pass) {
     bool check = pass == 0 && !oracle.empty();
     // The graph captures mask addresses, never RNG state. Refill on the
@@ -827,6 +849,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     embed(t, pass, prevRow, prevPair, prevPos);
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
+    if (graph && maskKinds() != graphKinds) graphs = false;
     if (!graphs || tight || pass <= capturePass) {
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
@@ -845,12 +868,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaStreamSynchronize(STREAM));
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
-  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
-  auto release = [&] {
-    for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
-    if (graph) CK(cudaGraphExecDestroy(graph));
-    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
-  };
+  passGuard.active = false;
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -938,6 +956,33 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   int firstAsym = *std::min_element(asym.begin(), asym.end());
   const auto modelRi = ri;
   if (M.has("output_residue_index")) ri.assign(M.i("output_residue_index"), M.i("output_residue_index") + L);
+  // The relaxation reader takes PDB records even when the requested file is CIF.
+  std::string pdbText;
+  if (RELAX || !cifPath(out)) {
+    pdbText.reserve((size_t)L * 8 * 82);
+    int serial = 1;
+    for (int i = 0; i < L; ++i) {
+      if (i && asym[i] != asym[i - 1]) pdbText += "TER\n";
+      int aa = std::min(std::max(aatype[i], 0), 20);
+      char chain = pdbChain(asym[i] - firstAsym);
+      // The reader takes five columns including the insertion code. Keep X at column 31.
+      long long seq = (long long)ri[i] + 1;
+      if (seq < -9999 || seq > 99999) seq = ((seq % 100000) + 100000) % 100000;
+      char res[16];
+      snprintf(res, sizeof res, seq >= -999 && seq <= 9999 ? "%4d    " : "%5d   ", (int)seq);
+      for (int a = 0; a < 37; ++a) {
+        if (mask37[aa * 37 + a] == 0) continue;
+        const float* p = &pos[((size_t)i * 37 + a) * 3];
+        char line[256];
+        int n = snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%s%8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", serial++ % 100000,
+                         strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a], RESTYPE3[aa],
+                         chain, res, p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
+        if (n < 0 || (size_t)n >= sizeof line) { fprintf(stderr, "Error formatting PDB record\n"); release(); return 1; }
+        pdbText.append(line, (size_t)n);
+      }
+    }
+    pdbText += "END\n";
+  }
   if (cifPath(out)) {
     std::vector<ScoreAtom> atoms;
     std::vector<float> bfactor((size_t)L * 37);
@@ -964,23 +1009,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   } else {
-  FILE* f = openOut(out, "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
-  int serial = 1;
-  for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 20);
-    char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
-    for (int a = 0; a < 37; ++a) {
-      if (mask37[aa * 37 + a] == 0) continue;
-      const float* p = &pos[((size_t)i * 37 + a) * 3];
-      fprintf(f, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", serial++,
-              strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a], RESTYPE3[aatype[i] > 19 ? 20 : aa],
-              chain, ri[i] + 1, p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
-    }
-  }
-  fprintf(f, "END\n"); closeOut(f, out);
+    FILE* f = openOut(out, "w");
+    fwrite(pdbText.data(), 1, pdbText.size(), f);
+    closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
   writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
@@ -992,10 +1025,17 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (RELAX) {
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
-    std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
-    std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
+    std::string summary, relaxed;
+    try {
+      std::lock_guard<std::recursive_mutex> l(CAPTURE_MU);
+      relaxed = omm_relax::relaxPdbText(pdbText, 3, 0, 0, summary);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "Error: --relax failed: %s\n", e.what());
+      release();
+      return 1;
+    }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
@@ -1125,10 +1165,15 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      int code = 1;
+      try {
+        M.load(input); loadChainNames(input);
+        if (!M.has("meta/tokens")) fprintf(stderr, "missing input token count in %s\n", input.c_str());
+        else code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      } catch (const std::exception& e) { fprintf(stderr, "%s\n", e.what()); }
       CK(cudaStreamSynchronize(STREAM));
-      forgetEntries(M.unload(seg));
+      if (code) releaseScratch();
+      if ((size_t)seg < M.segs.size()) forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
     if (IN_MULTI) return 0;

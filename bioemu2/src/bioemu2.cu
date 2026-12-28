@@ -17,12 +17,17 @@
 #include "sampler.cuh"
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
+#include "../../cpp/featurise/json.h"
 #include "../../cpp/featurise/standalone_api.h"
+#include <climits>
 #include "../../cpp/featurise/run_flags.h"
 #include "../../cpp/structure.h"
 #include <thread>
 #include <chrono>
 #include <unistd.h>
+
+#include "scope_guard.h"
+#include <exception>
 
 using namespace be2;
 
@@ -136,6 +141,18 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   const size_t per = (size_t)N * 3;
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
+  auto freeBatch = onExit([&] {
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    const cudaError_t se = cudaStreamSynchronize(STREAM);
+    if (!unwinding) CK(se);
+    for (float** p : {&dx, &dd}) {
+      if (*p) {
+        const cudaError_t fe = cudaFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(fe);
+      }
+    }
+  });
   std::vector<float> hx(per * batch), hd(per * batch);
   double denoiseMs = 0;
   Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
@@ -159,6 +176,10 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     double vjpMs = 0;
     size_t held = 0;
     Denoiser de = exact ? exact() : Denoiser{};
+    auto freeFkc = onExit([&] {
+      be2vjp::ARENA.release();
+      if (exact) freeDenoiser(de);
+    });
     const Denoiser& dv = exact ? de : d;
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles*, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
@@ -166,6 +187,16 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
       float* xd = dalloc(per);
+      auto freeXd = onExit([&] {
+        const bool unwinding = std::uncaught_exceptions() > 0;
+        const cudaError_t se = cudaStreamSynchronize(STREAM);
+        if (!unwinding) CK(se);
+        if (xd) {
+          const cudaError_t fe = cudaFree(xd);
+          xd = nullptr;
+          if (!unwinding) CK(fe);
+        }
+      });
       std::vector<float> hxf(per);
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
@@ -183,7 +214,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         r.gs.push_back(v.gs);
         held = std::max(held, v.bytes);
       }
-      CK(cudaFree(xd));
       vjpMs += ms(t0);
       return r;
     };
@@ -194,9 +224,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     printf("steered (edm_fkc, %zu potentials): the denoiser and its VJP %.1f ms (%.2f GB a tape), the host %.1f ms%s\n",
            specs.size(), vjpMs, held / 1e9, ms(t0) - vjpMs,
            nonFinite >= 0 ? (", a NON-FINITE weight from step " + std::to_string(nonFinite)).c_str() : "");
-    be2vjp::ARENA.release();
-    if (exact) freeDenoiser(de);
-    CK(cudaFree(dx)); CK(cudaFree(dd));
     std::vector<float> fmask(mask.begin(), mask.end());
     std::vector<std::vector<float>> out;
     for (auto& v : x) { std::vector<float> f(v.begin(), v.end()); centreMasked(f, fmask); out.push_back(f); }
@@ -205,14 +232,13 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = o.sampler == "edm_fk" ? 3 : 0;
+  auto resetSteerTimes = onExit([&] { STEER_TIMES = {}; });
   auto t0 = std::chrono::steady_clock::now();
   Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
   const double total = ms(t0);
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
-  STEER_TIMES = {};
-  CK(cudaFree(dx)); CK(cudaFree(dd));
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
   for (auto& v : x) {
@@ -228,47 +254,92 @@ static std::string stemOf(const std::string& pdb) {
   return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
 }
 
-static void writeStructure(const std::string& dir, const std::string& path, const std::vector<float>& x) {
-  if (!cifPath(path)) { writePdb(dir + "/pdb.template", path, x); return; }
-  const Json j = Json::parse(readText(dir + "/confidence.template.json"));
-  if (!j.get("atoms")) throw std::runtime_error("Re-featurise this BioEmu2 input to write mmCIF");
+// Read once before the first output. The featuriser's JSON reader throws on a
+// parse error so foldInput's existing catch can free this job and keep serving.
+struct OutputTemplate {
+  std::vector<int> order, residues;
+  std::vector<std::string> chains;
   std::vector<ScoreAtom> atoms;
-  for (auto& row : j.get("atoms")->arr) {
-    const auto& v = row.arr;
-    ScoreAtom a;
-    a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num;
-    a.res = a.comp = v[3].str; a.name = v[4].str; a.element = v[5].str;
-    a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
-    atoms.push_back(a);
-  }
   std::vector<std::pair<size_t, size_t>> bonds;
-  for (auto& pair : j.get("bonds")->arr) bonds.push_back({(size_t)pair.arr[0].num, (size_t)pair.arr[1].num});
-  try { writeCif(path, x, nullptr, atoms, bonds); }   // (a file it cannot write: named, and the job ends - #6)
-  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+};
+static OutputTemplate outputTemplate(const std::string& dir, int T, size_t slots, bool cif) {
+  using J = lf::Json;
+  J j;
+  const auto text = readText(dir + "/confidence.template.json");
+  try { j = lf::parseJson(text); }
+  catch (const std::runtime_error& e) { throw std::runtime_error(std::string("confidence.template.json: ") + e.what()); }
+  auto bad = [](const char* key) { return std::runtime_error(std::string("confidence.template.json invalid ") + key); };
+  auto array = [&](const char* key) -> const std::vector<J>& {
+    const J* v = j.get(key);
+    if (!v || !v->isArray()) throw bad(key);
+    return v->a;
+  };
+  auto integer = [&](const J& v, const char* key) {
+    if (!v.isNumber() || !(v.n >= INT_MIN && v.n <= INT_MAX) || v.n != std::trunc(v.n)) throw bad(key);
+    return (int)v.n;
+  };
+  const auto& tokens = array("tokens");
+  if (tokens.size() != (size_t)T)
+    throw std::runtime_error("confidence.template.json names " + std::to_string(tokens.size()) + " tokens of " + std::to_string(T));
+  const auto& ids = array("token_chain_ids");
+  const auto& res = array("token_res_ids");
+  if (ids.size() != tokens.size() || res.size() != tokens.size()) throw bad("token ID counts");
+  OutputTemplate o;
+  std::vector<unsigned char> seen(tokens.size());
+  for (int i = 0; i < T; ++i) {
+    int k = integer(tokens[i], "tokens");
+    if (k < 0 || k >= T || seen[k]) throw bad("token order");
+    seen[k] = 1;
+    o.order.push_back(k);
+    o.residues.push_back(integer(res[i], "token_res_ids"));
+    if (!ids[i].isString()) throw bad("token_chain_ids");
+    std::string id;
+    for (unsigned char c : ids[i].s) {
+      if (c < 32 || c == '"' || c == '\\') { char buf[7]; snprintf(buf, sizeof buf, "\\u%04x", (unsigned)c); id += buf; }
+      else id += (char)c;
+    }
+    o.chains.push_back(std::move(id));
+  }
+  if (!cif) return o;
+  if (!j.get("atoms")) throw std::runtime_error("Re-featurise this BioEmu2 input to write mmCIF");
+  for (const auto& row : array("atoms")) {
+    const auto& v = row.a;
+    if (v.size() < 8 || !v[1].isString() || !v[3].isString() || !v[4].isString() || !v[5].isString()) throw bad("atoms");
+    ScoreAtom a;
+    a.slot = (size_t)integer(v[0], "atom slot");
+    if (a.slot >= slots) throw bad("atom slot");
+    a.chain = v[1].s; a.seq = integer(v[2], "residue");
+    a.res = a.comp = v[3].s; a.name = v[4].s; a.element = v[5].s;
+    a.molecule = integer(v[6], "molecule"); a.het = v[7].kind == J::Bool ? v[7].b : integer(v[7], "het") != 0; a.icode = ' ';
+    o.atoms.push_back(std::move(a));
+  }
+  if (o.atoms.empty()) throw bad("atoms");
+  for (const auto& link : array("bonds")) {
+    if (link.a.size() != 2) throw bad("bonds");
+    size_t i = (size_t)integer(link.a[0], "bond"), k = (size_t)integer(link.a[1], "bond");
+    if (i >= o.atoms.size() || k >= o.atoms.size()) throw bad("bond index");
+    o.bonds.emplace_back(i, k);
+  }
+  return o;
 }
 
 // <stem>_confidences.json and <stem>_summary_confidences.json, AlphaFold 3's layout as the other ports write it:
 // the contact probabilities (the distogram's P(d < 8 A)), the token ids, in the job's token order - and NO pLDDT,
 // PAE or pTM, because the checkpoint has no confidence head; they are null, not invented
-static void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
-  std::ifstream in(dir + "/confidence.template.json");
-  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)\n", dir.c_str()); lfExit(1); }
-  Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-  std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
+static void writeConfidences(const OutputTemplate& meta, const std::string& pdb, const std::vector<float>& contacts) {
+  const auto& order = meta.order;
   const int n = (int)order.size();
-  if (n != T) { fprintf(stderr, "confidence.template.json names %d tokens of %d\n", n, T); lfExit(1); }
   std::vector<float> c((size_t)n * n);
-  for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) c[(size_t)i * n + k] = contacts[(size_t)order[i] * T + order[k]];
+  for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) c[(size_t)i * n + k] = contacts[(size_t)order[i] * n + order[k]];
   const std::string stem = stemOf(pdb);
-  FILE* f = openOut(stem + "_confidences.json", "w");
   std::string s = "{\"contact_probs\": ";
   appendMatrix2(s, c.data(), n);
+  FILE* f = openOut(stem + "_confidences.json", "w");
   fwrite(s.data(), 1, s.size(), f);
   fprintf(f, ",\n \"pae\": null,\n \"token_plddts\": null,\n \"atom_plddts\": null,\n \"token_chain_ids\": [");
-  auto& ids = j.get("token_chain_ids")->arr; auto& res = j.get("token_res_ids")->arr;
-  for (int i = 0; i < n; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", ids[i].str.c_str());
+  for (int i = 0; i < n; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", meta.chains[i].c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
-  for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", (int)res[i].num);
+  for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", meta.residues[i]);
   fprintf(f, "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n");
   closeOut(f, stem + "_confidences.json");
   f = openOut(stem + "_summary_confidences.json", "w");
@@ -387,6 +458,11 @@ static int foldInput(const Opts& given) {
     sInputs = s = nullptr;
     releaseScratch();
   }
+  auto cleanup = onExit([&] {
+    freeDenoiser(d);
+    for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+    releaseScratch();
+  });
   CK(cudaStreamSynchronize(STREAM));
   printf("static context %.1f ms\n", ms(t0));
   if (check && (M.has("o/denoise0.x") || M.has("o/vjp0.x") || M.has("o/denoise_dyn.x"))) {
@@ -488,7 +564,6 @@ static int foldInput(const Opts& given) {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
         return 1;
       }
     } else if (chain) {
@@ -502,17 +577,23 @@ static int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
-    for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
-      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    try {
+      if (contacts.size() != Pn) throw std::runtime_error("wrong contact matrix size");
+      size_t slots = (size_t)N;
+      for (const auto& x : out) slots = std::min(slots, x.size() / 3);
+      const bool cif = cifPath(o.out);
+      const auto meta = outputTemplate(o.dir, T, slots, cif);
+      for (size_t k = 0; k < out.size(); ++k) {
+        std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cif ? ".cif" : ".pdb");
+        if (cif) writeCif(path, out[k], nullptr, meta.atoms, meta.bonds);
+        else writePdb(o.dir + "/pdb.template", path, out[k]);
+      }
+      writeConfidences(meta, o.out, contacts);
+    } catch (const std::exception& e) {
+      lfFailJob(std::string("Error: ") + e.what());
     }
-    writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
-  freeDenoiser(d);
-  for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
-  releaseScratch();
   return 0;
 }
 
@@ -602,9 +683,14 @@ static int foldMain(int argc, char** argv) {
       }
       if (!optsValid(j)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
-      int code = foldInput(j);
+      const int code = runServedJob([&] {
+        M.load(input);
+        if (!M.has("meta/tokens") || !M.has("meta/atoms") || !M.has("meta/msa_rows") || !M.has("meta/n_valid_rows"))
+          lfFailJob("incomplete BioEmu2 input: " + input);
+        return foldInput(j);
+      });
       CK(cudaStreamSynchronize(STREAM));
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);

@@ -623,7 +623,7 @@ struct FrameStreamer {
   const int* gather = nullptr;
   std::vector<double> reference; double refCentre[3] = {};
   bool active = false;
-  ~FrameStreamer() { if (active) finish(); }
+  ~FrameStreamer() { if (active) try { finish(); } catch (...) {} }   // (left early: the first error is on its way out already)
   static bool isAtom(const std::string& l) { return l.size() >= 66 && (!l.compare(0, 4, "ATOM") || !l.compare(0, 6, "HETATM")); }
   static int planned(int steps) { return std::min(steps, MAX) + 1; }
   bool start(const std::string& d, size_t atoms3, int totalSteps, const int* residueAtomGather = nullptr) {
