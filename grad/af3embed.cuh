@@ -15,18 +15,23 @@ namespace grad {
 namespace af3 {
 
 // [aatype one-hot 31 | profile 31 | deletion mean | atom features P]
+// (isDna: targetDnClass's 449 columns (af3/src/atom.cuh targetFeatK) - a DNA token's unknown class (30) moves, of its restype
+// and of its profile, to two columns at the end; null: the 447)
 __global__ void targetFeatCatK(const int* aatype, const real* profile, const real* delMean, const real* atom, real* out,
-                               int n, int P) {
-  const int W = 63 + P;
+                               int n, int P, const int* isDna) {
+  const int W = 63 + P + (isDna ? 2 : 0);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * W) return;
   int i = t / W, c = t % W;
+  const bool dna = isDna && isDna[i];
+  if (c >= 63 + P) { out[t] = !dna ? 0 : c == 63 + P ? (aatype[i] == 30 ? (real)1 : 0) : profile[i * 31 + 30]; return; }
+  if (dna && (c == 30 || c == 61)) { out[t] = 0; return; }
   out[t] = c < 31 ? (aatype[i] == c ? (real)1 : 0) : c < 62 ? profile[i * 31 + c - 31] : c == 62 ? delMean[i] : atom[(size_t)i * P + c - 63];
 }
-__global__ void targetFeatAtomBwdK(const real* d, real* datom, int n, int P) {
+__global__ void targetFeatAtomBwdK(const real* d, real* datom, int n, int P, int W) {   // (W: the columns, 63 + P or two more)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * P) return;
-  datom[t] = d[(t / P) * (63 + P) + 63 + t % P];
+  datom[t] = d[(t / P) * W + 63 + t % P];
 }
 // boltz2's atom-only target_feat: the encoder's 384 columns plus six summed token terms (af3's targetFeatSumK) -
 // the residue type, the profile and mean deletion, the molecule type, the method (x-ray), the modified flag, and Boltz's
@@ -130,7 +135,8 @@ __global__ void dnaUnknownSumK(const real* d, const int* aatype, const int* isDn
   for (int t = 0; t < tokens; ++t) if (isDna && isDna[t] && aatype[t] == 30) acc += d[(size_t)t * C + c];
   g[c] += acc;
 }
-struct TargetFeat { DiffEncoder enc; bool atomOnly = false, chai = false; AtomSum sum; ChaiToken ct; TokenFlags flags{}; };
+// (dnCols: trunk.dialect.targetDnClass, the 449 columns - Protenix-2, Mol-1, OpenDDE; they need flags.isDna)
+struct TargetFeat { DiffEncoder enc; bool atomOnly = false, chai = false, dnCols = false; AtomSum sum; ChaiToken ct; TokenFlags flags{}; };
 struct TargetFeatSave { EncSave es; real *atom, *oh, *cat; const int* aatype; const real *profile, *delMean, *esm; };
 // boltz2's six tables, under targetFeat.encoder.targetFeatSum.
 inline void forEachParam(AtomSum& a, int C, int methods, bool dn, const std::function<void(const std::string&, Param&, size_t)>& f) {
@@ -168,7 +174,9 @@ inline TargetFeatSave targetFeatForward(TargetFeat& m, const AtomBatch& b, const
       m.sum.method.w, m.sum.mod.w, m.sum.dn ? m.sum.dnRes.w : nullptr, m.sum.dn ? m.sum.dnProf.w : nullptr, n, P);
     return s;
   }
-  targetFeatCatK<<<blocks((size_t)n * (63 + P)), 256, 0, STREAM>>>(aatype, profile, delMean, s.atom, out, n, P);
+  if (m.dnCols && !m.flags.isDna) { fprintf(stderr, "a 449-wide target_feat reads batch.isDna, which this input does not carry\n"); exit(1); }
+  targetFeatCatK<<<blocks((size_t)n * (63 + P + (m.dnCols ? 2 : 0))), 256, 0, STREAM>>>(aatype, profile, delMean, s.atom, out, n, P,
+                                                                                       m.dnCols ? m.flags.isDna : nullptr);
   return s;
 }
 inline void targetFeatBackward(TargetFeat& m, const AtomBatch& b, const TargetFeatSave& s, const real* dout,
@@ -195,7 +203,7 @@ inline void targetFeatBackward(TargetFeat& m, const AtomBatch& b, const TargetFe
       m.sum.mod.g, m.sum.dn ? m.sum.dnRes.g : nullptr, m.sum.dn ? m.sum.dnProf.g : nullptr, n, P);
     mmAT(s.profile, dout, m.sum.prof.g, n, 31, P);                       // (rows 0..30: the profile)
     mmAT(s.delMean, dout, m.sum.prof.g + (size_t)31 * P, n, 1, P);      // (row 31: the mean deletion)
-  } else targetFeatAtomBwdK<<<blocks((size_t)n * P), 256, 0, STREAM>>>(dout, datom, n, P);
+  } else targetFeatAtomBwdK<<<blocks((size_t)n * P), 256, 0, STREAM>>>(dout, datom, n, P, 63 + P + (m.dnCols ? 2 : 0));
   encBackward(m.enc, b, s.es, nullptr, nullptr, datom, ARENA.zeros(Rq * C), ARENA.zeros(rows * Cp), ARENA.zeros(Rq * C),
               nullptr, nullptr, nullptr);
 }

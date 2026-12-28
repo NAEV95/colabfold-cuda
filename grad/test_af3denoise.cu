@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
   c.Czt = (int)M.meta(P + ".trunkPairChannels"); c.Cst = (int)M.meta(P + ".trunkSingleChannels");
   c.F = (int)M.meta(P + ".targetFeatWidth"); c.rel = (int)M.meta(P + ".relativeWidth");
   c.nc = (int)M.at(P + ".fourierWeight").length; c.pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
+  c.dnCols = M.flag("trunk.dialect.targetDnClass");
   c.chai = M.flag("trunk.dialect.chaiDiffusionConditioning");
   c.split = !c.chai && has(P + ".zTrunkProjection"); c.relpe = !c.chai && !c.split && has(P + ".relpeProjection");
   g::af3::DiffEncoder& e = m.enc;

@@ -37,14 +37,21 @@ __global__ void relposK(const int* ri, const int* ti, const int* asym, const int
   int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(sym[i] - sym[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
   out[t] = (k == c0 || k == c1 || k == c3 || (k == c2 && sameEntity)) ? 1 : 0;
 }
-// out[r] = [a[r] | b[r]] with zero columns at p0, p1 (-1: none); back: split the gradient
-__global__ void concat2K(const real* a, int wa, const real* b, int wb, real* out, size_t rows, int p0, int p1, real* da, real* db) {
-  int w = wa + wb + (p0 >= 0) + (p1 >= 0);
+// out[r] = [a[r] | b[r]] with zero columns at p0, p1 (-1: none); back: split the gradient. tail 2: b's last two columns go
+// into p0 and p1 in place of zeros (targetDnClass's DNA-unknown columns; af3/src/diffusion.cuh concatPadK)
+__global__ void concat2K(const real* a, int wa, const real* b, int wb, real* out, size_t rows, int p0, int p1, real* da, real* db,
+                         int tail = 0) {
+  int w = wa + wb + (p0 >= 0) + (p1 >= 0) - tail;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * w) return;
   size_t r = t / w; int c = t % w;
   bool pad = c == p0 || c == p1;
   int src = c - (p0 >= 0 && c > p0) - (p1 >= 0 && c > p1);
+  if (pad && tail) {
+    const size_t q = r * wb + wb - tail + (c == p1);
+    if (!da) out[t] = b[q]; else if (db) db[q] += out[t];
+    return;
+  }
   if (!da) { out[t] = pad ? (real)0 : src < wa ? a[r * wa + src] : b[r * wb + (src - wa)]; return; }
   if (pad) return;
   if (src < wa) da[r * wa + src] += out[t];
@@ -120,7 +127,7 @@ __global__ void addRowVecK(real* x, const real* v, size_t rows, int C) {
 // ---------------------------------------------------------------- the conditioning
 struct DiffCond {
   int Cz = 0, Cs = 0, Czt = 0, Cst = 0, F = 0, rel = 139, nc = 0;
-  bool split = false, relpe = false, pad = false;
+  bool split = false, relpe = false, pad = false, dnCols = false;   // (dnCols: trunk.dialect.targetDnClass, F's last two columns are the pads')
   LayerNorm pairLn, singleLn, noiseLn, zTrunkLn, singleFinal;
   bool hasSingleFinal = false;
   Linear pairProj, singleProj, noiseProj, relpeProj, zTrunkProj;
@@ -136,7 +143,8 @@ struct DiffCond {
   const int *entRank = nullptr, *symRank = nullptr;     // [n]: the dense ranks of the entity and sym ids
   const real* declBonds = nullptr;                       // [n, n] (null: none)
   int width() const { return chai ? Czt + Cz : split ? 2 * Cz : relpe ? Czt + Cz : Czt + rel; }
-  int swidth() const { return Cst + F + (pad ? 2 : 0); }
+  int dnTail() const { return pad && dnCols ? 2 : 0; }
+  int swidth() const { return Cst + F + (pad ? 2 : 0) - dnTail(); }
 };
 struct CondSave {
   real *rel, *relProj, *tn, *tproj, *f2, *f2n, *pair0, *pair1, *pairOut, *f1, *f1n, *base, *e, *en, *nproj, *s0, *s1, *sOut, *sFinal, *pairPre;
@@ -194,7 +202,7 @@ inline CondSave condForward(DiffCond& c, const real* trunkSingle, const real* tr
   if (c.chai) { s.pairPre = s.pairOut; s.pairOut = ARENA.get(nn * c.Cz); s.lpf = lnForward(c.pairFinal, s.pairPre, s.pairOut, nn); }
   s.f1 = ARENA.get((size_t)n * SW);
   concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(trunkSingle, c.Cst, targetFeat, c.F, s.f1, n,
-                                                       c.pad ? c.Cst + 31 : -1, c.pad ? c.Cst + 63 : -1, nullptr, nullptr);
+                                                       c.pad ? c.Cst + 31 : -1, c.pad ? c.Cst + 63 : -1, nullptr, nullptr, c.dnTail());
   s.f1n = ARENA.get((size_t)n * SW); s.ls = lnForward(c.singleLn, s.f1, s.f1n, n);
   s.base = ARENA.get((size_t)n * c.Cs); c.singleProj.forward(s.f1n, s.base, n);
   s.tr = (real)0.25 * log(sigma / (real)16);
@@ -262,7 +270,7 @@ inline void condSingleBatchBackward(DiffCond& c, const CondSave& s, const real* 
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
   real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
   concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
-                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat);
+                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
 }
 // dpair [nn, Cz], dsingle [n, Cs] -> dtrunkSingle, dtrunkPair, dtargetFeat (added; any may be null). Either input may be
 // null, its half skipped: a batch backs each sample's single half and then the samples' summed pair once
@@ -285,7 +293,7 @@ inline void condBackward(DiffCond& c, const CondSave& s, const real* dpairIn, co
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
   real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
   concat2K<<<blocks((size_t)n * SW), 256, 0, STREAM>>>(nullptr, c.Cst, nullptr, c.F, df1, n, c.pad ? c.Cst + 31 : -1,
-                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat);
+                                                       c.pad ? c.Cst + 63 : -1, tsd, dtargetFeat, c.dnTail());
   }
   // pair
   if (!dpairIn) return;

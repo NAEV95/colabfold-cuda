@@ -100,6 +100,8 @@ int main(int argc, char** argv) {
                          (int)(M.at(S + "singleProjInStructure").length / (P + Ct)), has(S + "dx"), load);
     tfm.flags.isDna = M.has("batch.isDna") ? Idev("batch.isDna") : nullptr;
   }
+  tfm.dnCols = M.flag("trunk.dialect.targetDnClass");
+  if (tfm.dnCols) tfm.flags.isDna = M.has("batch.isDna") ? Idev("batch.isDna") : nullptr;
   tfm.atomOnly = M.flag("trunk.dialect.targetFeatAtomOnly");       // (boltz2: the encoder's columns plus six token terms)
   if (tfm.atomOnly) {
     const std::string S = E + ".targetFeatSum.";
@@ -158,7 +160,7 @@ int main(int argc, char** argv) {
   // chai-1's: its ESM2 rows, its declared bonds, its MSA's 41 columns (the port's chain hits)
   g::real *esm = nullptr, *tfS = nullptr; int esmE = 0, outS = 0;
   if (chai) {
-    const float* ef = esmEmbeddings(n, esmE);
+    const float* ef = esmEmbeddings(n, esmE, "");   // (no language-model output file)
     esm = devReal(ef, (size_t)n * esmE);
     outS = tfm.ct.structure.N; GK(cudaMalloc(&tfS, (size_t)n * outS * sizeof(g::real)));
     if (M.has("batch.declaredBondMatrix")) eb.declaredBonds = devReal(Fdev("batch.declaredBondMatrix"), nn);
@@ -184,7 +186,7 @@ int main(int argc, char** argv) {
   {
     g::real *pp = devReal(std::vector<double>(nn * te.C, 0)), *pss = devReal(std::vector<double>((size_t)n * te.Cs, 0));
     g::ARENA.reset();
-    if (!chai && te.F != (tfm.atomOnly ? 0 : 63) + e.perToken) { fprintf(stderr, "target_feat %d wide, 63 + %d expected\n", te.F, e.perToken); return 1; }
+    if (!chai && te.F != (tfm.atomOnly ? 0 : 63) + e.perToken + (tfm.dnCols ? 2 : 0)) { fprintf(stderr, "target_feat %d wide, 63 + %d expected\n", te.F, e.perToken); return 1; }
     g::af3::targetFeatForward(tfm, b, aatype, profile, delMean, tf, esm, tfS);
     g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
     // the distogram on the port's z_init (a pair any head could read)

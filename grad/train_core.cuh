@@ -1151,6 +1151,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     g::af3::forEachParam(e, E, "targetFeat.reference", nb, M.flag(E + ".pairNormPerBlock"), M.has(E + ".blocks.0.ffwAToB"),
                          M.has(E + ".blocks.0.queryLayerNormScale"), !M.has(E + ".blocks.0.Transition2"), has, load);
     stackFlags(e.stack, E + ".blocks.0");
+    tfm.dnCols = M.flag("trunk.dialect.targetDnClass");
     tfm.atomOnly = M.flag("trunk.dialect.targetFeatAtomOnly");       // (boltz2: the encoder's columns plus six token terms)
     if (tfm.atomOnly) {
       const std::string S = E + ".targetFeatSum.";
@@ -1244,6 +1245,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     c.Czt = (int)M.meta(P + ".trunkPairChannels"); c.Cst = (int)M.meta(P + ".trunkSingleChannels");
     c.F = (int)M.meta(P + ".targetFeatWidth"); c.rel = (int)M.meta(P + ".relativeWidth");
     c.nc = (int)M.at(P + ".fourierWeight").length; c.pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
+    c.dnCols = M.flag("trunk.dialect.targetDnClass");
+    if (c.dnCols && (!c.pad || c.F != 449)) { fprintf(stderr, "%s: a DNA-unknown target_feat is 449 wide into two padded columns, not %d%s\n", PROG, c.F, c.pad ? "" : " unpadded"); return 1; }
+    if (c.dnCols && te.F != 63 + tfm.enc.perToken + 2) { fprintf(stderr, "%s: target_feat is %d columns and the trunk reads %d\n", PROG, 63 + tfm.enc.perToken + 2, te.F); return 1; }
     c.split = has(P + ".zTrunkProjection"); c.relpe = !c.split && has(P + ".relpeProjection");
     g::af3::DiffEncoder& e = dn.enc;
     e.C = (int)M.meta(E + ".channels"); e.Cp = (int)M.meta(E + ".pairChannels"); e.H = (int)M.meta(E + ".heads");
